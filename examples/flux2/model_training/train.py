@@ -32,8 +32,13 @@ class Flux2ImageTrainingModule(DiffusionTrainingModule):
         task="sft",
         prompt_embedding_path=None,
         reference_sizes=None,
+        style_kv_mode="off",
     ):
         super().__init__()
+        if style_kv_mode not in ("off", "isolated") or (style_kv_mode != "off" and task != "sft"):
+            raise ValueError("Style KV training supports --style-kv-mode isolated with raw-image sft only")
+        if style_kv_mode != "off" and "edit_image" not in (extra_inputs or "").split(","):
+            raise ValueError("Style KV training requires --extra_inputs edit_image in [content, style] order")
         if reference_sizes is not None and task.endswith(":train"):
             raise ValueError("Reference sizes must be set with raw images (sft or :data_process); "
                              "regenerate preprocessed data before :train")
@@ -67,6 +72,9 @@ class Flux2ImageTrainingModule(DiffusionTrainingModule):
             preset_lora_path, preset_lora_model,
             task=task,
         )
+        if style_kv_mode != "off":
+            from style_kv_cache import attach_style_kv_cache
+            attach_style_kv_cache(self.pipe, style_kv_mode)
 
         # Other configs
         self.use_gradient_checkpointing = use_gradient_checkpointing
@@ -126,6 +134,8 @@ def flux2_parser():
     parser = add_reference_size_arguments(parser)
     parser.add_argument("--tokenizer_path", type=str, default=None, help="Path to tokenizer.")
     parser.add_argument("--prompt_embedding_path", type=str, default=None, help="Fixed Klein-4B prompt cache; skip text encoder and tokenizer.")
+    parser.add_argument("--style-kv-mode", "--style_kv_mode", choices=("off", "isolated"), default="off",
+                        help="Train joint text/style attention isolated from generated/content tokens; retain all gradients.")
     parser.add_argument("--initialize_model_on_cpu", default=False, action="store_true", help="Whether to initialize models on CPU.")
     return parser
 
@@ -169,6 +179,7 @@ if __name__ == "__main__":
         tokenizer_path=args.tokenizer_path,
         prompt_embedding_path=args.prompt_embedding_path,
         reference_sizes=reference_size_settings(args),
+        style_kv_mode=args.style_kv_mode,
         trainable_models=args.trainable_models,
         lora_base_model=args.lora_base_model,
         lora_target_modules=args.lora_target_modules,

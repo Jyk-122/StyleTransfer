@@ -1,0 +1,143 @@
+# 文本 + 风格联合逐层 KV cache
+
+当前支持 FLUX.2-klein-4B、batch 1、CFG 1，参考图顺序为 `[content, style]`。
+新增逻辑在项目根目录 `style_kv_cache.py`，通过实例级适配接入现有 DiT；没有修改 `diffsynth/` 源文件、模型层数、宽度或参数名。
+
+## 三种模式
+
+为兼容现有命令，参数仍叫 `--style-kv-mode`，但 `isolated` / `cached` 的静态分支现在包含**文本和风格**。配置与计时中的 `scope` 为 `text_style`。
+
+| `--style-kv-mode` | 注意力关系 | 文本 + 风格计算 | 用途 |
+|---|---|---|---|
+| `off`（默认） | 原来的全量双向注意力 | 每步重算 | 原始质量/速度基线 |
+| `isolated` | 文本、风格只读取文本和风格；内容、生成 token 读取所有 token | 每步重算，保留全部梯度 | 适配训练、隔离结构的质量验证 |
+| `cached` | 与 `isolated` 相同 | 按时间步预计算各层文本和风格 K/V，跨内容图复用 | 推理速度验证 |
+
+双流和单流 block 都遵守下面的规则。行表示 query，列表示可读取的 key/value：
+
+| Query \ Key/Value | 文本 | 风格 | 生成 | 内容 |
+|---|---|---|---|---|
+| 文本 | ✓ | ✓ | — | — |
+| 风格 | ✓ | ✓ | — | — |
+| 生成 | ✓ | ✓ | ✓ | ✓ |
+| 内容 | ✓ | ✓ | ✓ | ✓ |
+
+双流 block 仍保留文本/图像各自的投影、调制和 FFN；联合缓存不意味着共享它们的参数。缓存命中时，实时 DiT 分支只计算 `[生成, 内容]` 的 Q/K/V、注意力输出和 FFN，同时读取各层缓存的 `[文本, 风格]` K/V。
+
+**`off` → `isolated` 是模型计算方式的改变，可能改变质量，需要训练验证。**
+**`isolated` → `cached` 才是在同一注意力结构下复用等价计算。** GPU 内核和浮点累加顺序可能造成小数值差异，不承诺像素逐位相同。
+
+保留原来的 timestep 调制：4 步各有一套缓存，不把第一步的 K/V 近似用于其他步。固定同一 prompt、风格和时间步后，后续内容图从第一步起就可以命中对应缓存。
+prompt embedding cache 省去 text encoder；联合 KV cache 进一步省去命中时文本和风格的 DiT 分支计算。两者可以一起使用。本版本不缓存 VAE，内容和风格仍各编码一次。
+
+## 与官方两个函数的关系
+
+[官方 `model.py`](https://github.com/black-forest-labs/flux2/blob/main/src/flux2/model.py) 的 `forward_kv_extract` / `forward_kv_cached` 配合参考图自注意力隔离、固定参考时间步。
+[官方采样器](https://github.com/black-forest-labs/flux2/blob/main/src/flux2/sampling.py) 默认首步提取，后续步读取；这是默认调用方式，不代表缓存只能在一次生成内部使用。
+
+这里借鉴参考分支隔离和逐层 K/V 注入的机制，适配 DiffSynth 的模块与权重命名，并保留各去噪时间步。
+本实现把文本和风格组成联合静态分支，内容仍属于动态分支。若把内容也放进能互相读取的静态分支，内容变化就可能使这些 K/V 失效。
+当前 4B checkpoint 并不是官方专门适配的 9B-KV 权重，不能由接口存在推断原 4B 质量不变。
+
+## 推理：固定输入比较三个模式
+
+在同一个 Bash 会话运行。模型、LoRA、参考图路径请使用服务器当前实际路径；下面给出工程现有路径示例。
+
+```bash
+KV_MODEL_DIR="/data3/jiangyikun/AIGC/models/FLUX.2-klein-4B"
+KV_LORA_PATH="./models/style_transfer/FLUX.2-klein-4B_lora_StyleExpert-40k/step-2000.safetensors"
+KV_PROMPT_PATH="./models/style_transfer/fixed_prompt_bf16.safetensors"
+KV_REFERENCES_DIR="/data3/jiangyikun/AIGC/StyleExpert/assets/examples"
+
+kv_common=(
+  --model-path "$KV_MODEL_DIR"
+  --lora-path "$KV_LORA_PATH" --alpha 0.5
+  --prompt-embedding-path "$KV_PROMPT_PATH"
+  --references-dir "$KV_REFERENCES_DIR"
+  --content-count 4 --style-count 4
+  --height 768 --width 768
+  --content-height 1024 --content-width 1024
+  --style-height 1024 --style-width 1024
+  --steps 4 --cfg 1 --seed 0 --dtype bfloat16
+  --warmup-runs 1 --profile-components
+)
+
+python infer.py "${kv_common[@]}" --style-kv-mode off \
+  --output-dir ./datasets/outputs/joint_kv_baseline
+
+python infer.py "${kv_common[@]}" --style-kv-mode isolated \
+  --output-dir ./datasets/outputs/joint_kv_isolated
+
+python infer.py "${kv_common[@]}" --style-kv-mode cached \
+  --output-dir ./datasets/outputs/joint_kv_cached
+```
+
+- `off` 与 `isolated` 比较文本 + 风格联合隔离的质量代价。先用已有 LoRA 做诊断；正式验收还要使用联合隔离模式训练后的 checkpoint。
+- `isolated` 与 `cached` 使用同一 checkpoint、alpha、输入、seed、尺寸，比较执行一致性与速度。
+- 去掉 `--prompt-embedding-path` 即可保留原来的文本输入方式。使用 prompt cache 时仍必须匹配缓存内的 prompt。
+- 本例指定方形参考图输入；非方形原图会使用已有尺寸参数的缩放/裁剪逻辑。此次没有改变分辨率处理规则。
+
+## 训练
+
+在服务器现用训练命令上追加：
+
+```bash
+--style-kv-mode isolated \
+--output_path ./models/style_transfer/FLUX.2-klein-4B_lora_text_style_kv
+```
+
+如果服务器的 `train.sh` 已经是正确的数据/超参数配置，也可以直接使用它已有的参数透传：
+
+```bash
+bash train.sh \
+  --style-kv-mode isolated \
+  --output_path ./models/style_transfer/FLUX.2-klein-4B_lora_text_style_kv
+```
+
+本地 `train.sh` 仍是旧的 OmniStyle 路径和学习率快照，不代表服务器最新 StyleExpert 配置。此改动没有覆盖数据路径或学习率。
+
+如需继续训练现有 LoRA，额外传 `--lora_checkpoint /实际路径/checkpoint.safetensors`，并保持 rank/目标模块兼容。
+推理的 `--alpha 0.5` 不会自动转换为续训权重的缩放；它和训练 LoRA 参数不是同一个设置。
+
+训练只支持 raw-image `sft` 的 `isolated` 模式，每个 batch 正常重算文本 + 风格分支并反传，不保存跨 optimizer step 的旧 K/V。
+LoRA checkpoint 的参数名保持原样；推理新 checkpoint 时仍需显式指定 `isolated` 或 `cached`，注意力模式没有编码进 LoRA 权重文件。
+如果已有按旧版“风格只读自身”规则训练的 checkpoint，其训练结构与现在不同；可以加载作初始化，但不能视为已经适配当前联合隔离规则。比较实验请使用新的输出目录。
+
+## 缓存生命周期与计时
+
+- 当前是**进程内缓存**，没有新增磁盘 KV 导出/加载流程。退出程序后需要重新建立。
+- 缓存身份包含实际 prompt embedding、文本位置编号、风格 latent 和风格位置编号；每组条件下再按时间步、guidance、dtype/device 区分缓存。改变文本或风格会使整组缓存失效；保持这些条件和时间步不变时，改变内容或 seed 可以复用。
+- 权重和 LoRA 加载强度必须固定。Python 调用中若修改它们，必须调用 `pipe.style_kv_cache.clear()`；CLI 每次重新加载模型会创建新缓存。
+- 内存中只保留一组 `(prompt, style)` 的各时间步缓存。`infer.py` 使用固定 prompt，其 `cached` 模式按风格组织生成顺序，依次处理不同内容；文件名、manifest 对应关系和 seed 不变。
+- 第一张新条件结果会建立缓存。4 步通常执行 4 次文本 + 风格提取 forward 和 4 次动态 forward；后续同条件图片仅执行 4 次动态 forward。
+- `--warmup-runs` 仍只预热第一组输入，不会自动预热所有风格。
+- `timing.json` 的 `style_kv_cache` 记录 `scope: text_style`、每张的命中/新建数量、当前缓存大小，以及冷缓存/热缓存样本数、热缓存平均耗时。
+- `component_profile.mean_seconds.dit` 包含所有 DiT forward，**包括该样本内的缓存建立**。整体平均值可能混合冷/热缓存；评估重复风格场景时同时查看 `mean_warm_pipeline_seconds`。这里“热”只表示 KV 命中，不代表所有 GPU 内核都已充分预热。
+- `style_vae` 和它的理想缓存节省估计仍仅指 VAE 编码，与实际启用的 DiT KV cache 分开统计。
+
+### 分别测量缓存建立与读取缓存的 DiT 计算
+
+在现有推理命令中同时使用 `--style-kv-mode cached --profile-components`，终端会在 `dit` 下显示以下分项；仍使用同一段设备同步后的 wall time，没有为分项增加额外同步：
+
+| 分项 | 测量范围 |
+|---|---|
+| `cache_build` | 当前时间步的文本 + 风格 DiT forward，包括逐层 K/V 的提取与复制 |
+| `cached_compute` | `[生成, 内容]` 读取缓存 K/V 的 DiT forward；包括使用刚建立的缓存，也包括后续图片的缓存命中 |
+| `regular` | 没有提取或传入 KV 的 DiT forward，即 `off` / `isolated` 的正常计算 |
+
+三项之和为原来的 `dit`，是它的内部拆分，不会在 `total` 中重复计入。`cache_build` 不包括风格 VAE 或文本编码；缓存身份哈希、缓存查找、DiT 调用前的张量拼接等仍计入 `other`。
+
+未预热的新条件在 4 步下通常有 `cache_build=4` 次、`cached_compute=4` 次；同条件命中时则是 `0` 次与 `4` 次。`off` / `isolated` 的 4 次调用全部归入 `regular`。
+
+`timing.json` 中的字段位置：
+
+- `component_profile.samples[i].dit_breakdown`：每张图片三项各自的 `seconds`（该图片所有步的累计）、`calls` 和 `forward_seconds`（各项按调用顺序排列的逐次耗时）。`infer_state.json` 的对应图片 `components` 内也保存同样的数据。
+- `component_profile.dit_breakdown.mean_seconds`：每张生成图片的平均分项耗时，未发生的分项按 0 计入。终端分项显示的就是这个值，占比以 DiT 总时间为分母。
+- `component_profile.dit_breakdown.mean_seconds_when_present.cache_build`：只在发生缓存建立的图片上求平均，每张累计其所有时间步的建立耗时。终端也会单独显示它，避免被大量缓存命中图片稀释。
+- `component_profile.dit_breakdown.total_calls` 和 `sample_count_with_calls`：各分项的累计调用次数与发生该分项的图片数量。
+
+预热仍被排除：如果只有一种风格且 `--warmup-runs 1`，缓存已在预热时建立，正式样本的 `cache_build` 为 0 是正常结果。要记录首次建立，可使用 `--warmup-runs 0`，但首次调用也可能包含 GPU 内核初始化等冷启动开销。比较不同运行时保持预热设置一致，并使用新的 `--output-dir`。
+
+按 BF16、25 层、隐藏维度 3072、512 个文本 token 估算，文本 + 风格 K/V 的 4 步缓存：风格 512×512 约 **1.76 GiB**，风格 1024×1024 约 **5.27 GiB**；不含权重、激活和临时张量。相比仅缓存风格，512 个文本 token 在 4 步合计增加约 600 MiB。缩短 prompt 的最大序列长度会按实际 token 数减少这部分存储。
+
+本地开发检查放在已忽略的 `dev_tests/`。小型真实 DiT 验证了联合隔离注意力与显式 mask 的输出/梯度、文本与风格双向交互、静态分支不依赖生成/内容、缓存逐步预测、跨内容复用、prompt/文本位置/风格变化时失效、无 text encoder 推理、LoRA 反传、gradient checkpointing 和计时口径。未验证 H20 实际速度或正式模型的风格迁移质量。

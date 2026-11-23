@@ -39,7 +39,9 @@ def parser():
     p.add_argument("--prompt-embedding-path", type=Path, help="Fixed prompt cache; skip text encoder/tokenizer (CFG 1)")
     p.add_argument("--warmup-runs", type=int, default=0, help="Warmup calls excluded from timing; use 1+ for comparisons")
     p.add_argument("--profile-components", action="store_true",
-                   help="Time content/style VAE, DiT, decode and total; estimate style VAE cache savings without caching")
+                   help="Time VAE, DiT (KV construction/cached compute/regular), decode and total; estimate style VAE cache savings")
+    p.add_argument("--style-kv-mode", choices=("off", "isolated", "cached"), default="off",
+                   help="Joint text/style attention: isolated recomputes; cached reuses per-timestep KV across content images (CFG 1)")
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--steps", type=int, default=4)
     p.add_argument("--cfg", type=float, default=1.0)
@@ -58,6 +60,8 @@ def build_cases(args):
     settings.update(model_path=str(args.model_path), lora_path=str(args.lora_path) if args.lora_path else None,
                     alpha=args.alpha if args.lora_path else 0.0, output_format="raw_png",
                     profile_components=args.profile_components,
+                    style_kv_mode=args.style_kv_mode,
+                    style_kv_scope="text_style" if args.style_kv_mode != "off" else None,
                     edit_image_auto_resize=reference_sizes is None, reference_sizes=reference_sizes,
                     embedded_guidance=4.0, rand_device="cpu")
     cases = []
@@ -105,6 +109,8 @@ def main(argv=None):
             raise ValueError("Cache mode requires CFG 1 and a prompt matching the cache")
     if args.prompt is None:
         args.prompt = cache["prompt"] if cache is not None else PROMPT
+    if args.style_kv_mode != "off" and args.cfg != 1:
+        raise ValueError("Style KV modes require CFG 1")
     if (args.content_count < 1 or args.style_count < 1 or args.steps < 1
             or args.warmup_runs < 0
             or not math.isfinite(args.alpha) or not math.isfinite(args.cfg) or not args.prompt.strip()
@@ -127,7 +133,7 @@ def main(argv=None):
                      "lora_sha256": sha256_file(args.lora_path) if args.lora_path else None,
                      "model_identity": local_model_identity(args.model_path), "runtime": runtime_versions(),
                      "implementation": {name: sha256_file(root / name) for name in (
-                         "infer.py", "eval/generate.py", "eval/common.py", "diffsynth/pipelines/flux2_image.py", "fixed_prompt.py", "image_sizes.py", "inference_profile.py")}}
+                         "infer.py", "eval/generate.py", "eval/common.py", "diffsynth/pipelines/flux2_image.py", "fixed_prompt.py", "image_sizes.py", "inference_profile.py", "style_kv_cache.py")}}
     identity = fingerprint(specification)
     config_path = args.output_dir / "infer_config.json"
     if config_path.exists():
@@ -151,9 +157,16 @@ def main(argv=None):
     if not pending:
         print("All predictions and previews already exist; prediction hashes verified.")
         return 0
+    if args.style_kv_mode == "cached":
+        # Keep one (prompt, style) pair's banks resident; reuse across contents.
+        pending.sort(key=lambda row: row["style"])
     import torch
     load_start = time.perf_counter()
     pipe = make_cached_pipeline(args, cache) if cache is not None else make_pipeline(args)
+    style_controller = None
+    if args.style_kv_mode != "off":
+        from style_kv_cache import attach_style_kv_cache
+        style_controller = attach_style_kv_cache(pipe, args.style_kv_mode)
     if args.device.startswith("cuda"):
         torch.cuda.synchronize(args.device)
     load_seconds = time.perf_counter() - load_start
@@ -169,12 +182,14 @@ def main(argv=None):
         generate(images[row["content"]], images[row["style"]])
     times = []
     component_samples = []
+    style_kv_samples = []
     if args.profile_components:
         from inference_profile import profile_inference, summarize_profiles, print_profile_summary
     for index, row in enumerate(pending):
         try:
             content, style = images[row["content"]], images[row["style"]]
             components = None
+            kv_before = style_controller.stats() if style_controller is not None else None
             if args.profile_components:
                 result, components = profile_inference(pipe, lambda: generate(content, style), args.device)
                 elapsed = components["seconds"]["total"]
@@ -193,6 +208,12 @@ def main(argv=None):
             if components is not None:
                 state[row["id"]]["components"] = components
                 component_samples.append({"id": row["id"], **components})
+            if style_controller is not None:
+                kv_stats = style_controller.stats()
+                for key in ("hits", "misses"):
+                    kv_stats[key] -= kv_before[key]
+                state[row["id"]]["style_kv_cache"] = kv_stats
+                style_kv_samples.append({"id": row["id"], "pipeline_seconds": elapsed, **kv_stats})
         except Exception as exc:
             state[row["id"]] = {"status": "error", "error": f"{type(exc).__name__}: {exc}"}
             print(f"{row['id']}: {exc}", file=sys.stderr)
@@ -203,6 +224,13 @@ def main(argv=None):
     component_report = summarize_profiles(component_samples) if args.profile_components else None
     if component_report is not None:
         print_profile_summary(component_report)
+    warm_kv_times = [sample["pipeline_seconds"] for sample in style_kv_samples
+                     if sample["misses"] == 0 and sample["hits"] == args.steps]
+    cold_kv_pairs = sum(sample["misses"] > 0 for sample in style_kv_samples)
+    if args.style_kv_mode == "cached":
+        print(f"Text+style KV cache: {cold_kv_pairs} cold pairs, {len(warm_kv_times)} warm-cache pairs.")
+        if warm_kv_times:
+            print(f"Mean warm-cache pipeline time: {statistics.mean(warm_kv_times):.3f}s (excludes KV construction).")
     write_json(args.output_dir / "timing.json", {
         "scope": "This invocation; pipeline time excludes loading, warmup, image I/O and saving",
         "conditioning_mode": "cached" if cache is not None else "text",
@@ -211,6 +239,9 @@ def main(argv=None):
         "mean_pipeline_seconds": statistics.mean(times) if times else None,
         "median_pipeline_seconds": statistics.median(times) if times else None,
         "component_profile": component_report,
+        "style_kv_cache": {"mode": args.style_kv_mode, "scope": "text_style", "samples": style_kv_samples,
+                           "cold_pairs": cold_kv_pairs, "warm_pairs": len(warm_kv_times),
+                           "mean_warm_pipeline_seconds": statistics.mean(warm_kv_times) if warm_kv_times else None},
     })
     return int(any(state.get(row["id"], {}).get("status") != "ok" for row in cases))
 
