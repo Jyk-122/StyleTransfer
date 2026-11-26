@@ -96,7 +96,7 @@ python -m prune.layer_score_tinyfusion \
 - 默认 200 次更新内逐渐收紧预算，最多不超过总更新数；温度从 1 下降到 0.5。每次优化更新使用一组内容/风格/seed 的全部采样步，逐步 backward 以控制激活内存。默认开启 gradient checkpointing，必要时可加 `--gradient-checkpointing-offload`。
 - 默认每 100 次更新写一次分数，metadata 的 `complete` 区分中间结果与完整运行，`completed_updates` 记录实际更新数。这些快照只供查看评分，不是可恢复优化器状态的训练 checkpoint。
 - 日志和 metadata 都记录实际期望参数量。软预算惩罚不保证正好达到目标；请检查收敛情况，再根据分数和每层参数量选择离散结构。
-- `--save-lora` 可选，保存搜索阶段的 LoRA，后续加载仍使用记录的 `alpha`。固定删层后的恢复训练应另做；此文件不能当作已验证的最终剪枝模型。由于实际推理重新融合权重，BF16 舍入也可能带来细小差异。
+- `--save-lora` 可选，保存搜索阶段的 LoRA，后续加载仍使用记录的 `alpha`。固定删层后的恢复训练应另做；此文件不能当作已验证的最终剪枝模型。训练入口现已支持评分文件 + 参数预算，并通过 `--lora_checkpoint` 继续训练同一组 LoRA，见 [固定剪层后的 LoRA 续训](../README_PATCHES.md#固定剪层后的-lora-续训)。公平比较两种排序时，应从同一份原始风格 LoRA 初始化。由于实际推理重新融合权重，BF16 舍入也可能带来细小差异。
 
 这是单进程/单卡入口。无需 `accelerate launch`，不支持 DDP。实际 4B 模型的显存和运行时间需要在训练服务器上测量。
 
@@ -134,7 +134,7 @@ for name in sorted(metadata["layer_order"], key=lambda name: scores[name].item()
 
 metadata 还包括方法、原始层顺序、每层/共享参数量、LoRA 与数据哈希、输入和预处理设置、KV 模式、采样步数、seed 等。参数量只统计 DiT，不包括 VAE、文本编码器、激活或 KV 存储。
 
-单层排名不能保证多层组合损失可加。这个目录完成的是**评分与排序依据的导出**；现在可以用根目录的 `patch_layer_prune.py` 根据评分实际删除模块，详见 [补丁接口与推理使用说明](../README_PATCHES.md)。固定结构后的 LoRA 恢复训练仍需另外进行。
+单层排名不能保证多层组合损失可加。这个目录完成的是**评分与排序依据的导出**；根目录的 `patch_layer_prune.py` 根据评分设置静态跳层，完整权重和原始层号保持不变。训练端也复用同一补丁，继续训练活动层的同一组 LoRA，详见 [补丁接口与训练/推理使用说明](../README_PATCHES.md)。
 
 已有评分文件可直接传给推理入口，无需重新评分：
 
@@ -146,7 +146,7 @@ python infer.py \
   --output-dir prune/results/amber_2b_images
 ```
 
-其余模型、LoRA、参考图、尺寸参数沿用当前推理设置。换成 `layer_score_tinyfusion.safetensors` 即使用该排名。预算包含共享 DiT 参数，实际保留参数量不超过预算；输出目录中的 `layer_prune.json` 记录实际层集合、参数量和重编号映射。
+其余模型、LoRA、参考图、尺寸参数沿用当前推理设置。换成 `layer_score_tinyfusion.safetensors` 即使用该排名。预算包含共享 DiT 参数，活动主干参数量不超过预算；完整权重仍加载。输出目录中的 `layer_prune.json` 记录活动/跳过层及参数量，层号无需重排。
 
 ## 本地验证
 

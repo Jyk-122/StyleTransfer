@@ -241,7 +241,7 @@ def attach_style_kv_cache(pipe, mode="isolated"):
     pipe.units.insert(index + 1, JointConditionLayoutUnit(controller))
     pipe.model_fn = controller.model_fn
     pipe.style_kv_cache = controller
-    # A structural patch may receive just pipe.dit. Give it access to the same
-    # controller so layer removal can invalidate banks before reindexing keys.
+    # The layer-skip patch may receive just pipe.dit. Invalidate the same banks
+    # when its execution mask changes; keys always use original layer indices.
     pipe.dit._style_kv_cache_controller = controller
     return controller

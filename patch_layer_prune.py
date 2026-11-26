@@ -1,21 +1,25 @@
-"""Physically remove FLUX.2 blocks using an importance file and a DiT budget.
+"""Select FLUX.2 blocks to skip without changing modules, weights or layer IDs.
 
-Load/fuse LoRA using the original layer indices BEFORE this patch. The patch
-keeps ordinary ModuleLists in their original execution order, with compact new
-indices. It holds no references to removed modules or their parameters.
+The budget counts active backbone parameters, excluding LoRA A/B factors.
+All weights remain loaded; an instance-local forward skips marked blocks before
+checkpointing. DiffSynth source and the model class remain unchanged.
+For training, attach after LoRA initialization and before optimizer creation.
 """
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 from decimal import Decimal
-import gc
 import hashlib
 import json
 import math
 from pathlib import Path
+from types import MethodType
 
 import torch
 from safetensors import safe_open
+
+from diffsynth.core.gradient import gradient_checkpoint_forward
+from diffsynth.models.flux2_dit import Flux2DiT
 
 
 COLLECTIONS = ("transformer_blocks", "single_transformer_blocks")
@@ -30,12 +34,14 @@ class LayerPruneReport:
     target_parameters: int
     original_parameters: int
     shared_parameters: int
-    retained_parameters: int
+    active_parameters: int
     kept_layers: tuple[str, ...]
-    removed_layers: tuple[str, ...]
-    original_to_pruned: dict[str, str]
+    skipped_layers: tuple[str, ...]
     layer_parameters: dict[str, int]
     layer_scores: dict[str, float]
+    original_lora_parameters: int = 0
+    active_lora_parameters: int = 0
+    mode: str = "skip"
 
     def stats(self):
         """JSON-serializable provenance; all layer names refer to the original model."""
@@ -70,6 +76,13 @@ def read_layer_importance(path):
     return scores, metadata, digest
 
 
+def _base_parameter_count(module):
+    # PEFT wraps each Linear's weight in base_layer and adds A/B factors.
+    # Use the same backbone budget and score metadata as fused inference.
+    return sum(p.numel() for name, p in module.named_parameters()
+               if not {"lora_A", "lora_B"}.intersection(name.split(".")))
+
+
 def _inventory(dit):
     counts = {}
     for name in COLLECTIONS:
@@ -77,8 +90,8 @@ def _inventory(dit):
         if not isinstance(blocks, torch.nn.ModuleList):
             raise ValueError(f"Expected FLUX.2 DiT ModuleList {name}")
         for i, block in enumerate(blocks):
-            counts[f"{name}.{i}"] = sum(p.numel() for p in block.parameters())
-    total = sum(p.numel() for p in dit.parameters())
+            counts[f"{name}.{i}"] = _base_parameter_count(block)
+    total = _base_parameter_count(dit)
     shared = total - sum(counts.values())
     if not counts or shared < 0:
         raise ValueError("Expected a nonempty DiT with independently owned block parameters")
@@ -95,26 +108,93 @@ def _check_metadata(metadata, counts, shared, total):
             raise ValueError("Invalid layer parameter metadata")
         recorded = {row.get("name"): row.get("parameters") for row in layers}
         if recorded != counts:
-            raise ValueError("Score file block parameter counts do not match the model; "
-                             "fuse existing LoRA before pruning and add trainable adapters afterwards")
+            raise ValueError("Score file block parameter counts do not match the model's base weights")
     for key, expected in (("shared_parameters", shared), ("total_dit_parameters", total)):
         if key in metadata and metadata[key] != expected:
             raise ValueError(f"Score file {key} does not match the model")
 
 
+def _forward(self, hidden_states, encoder_hidden_states=None, timestep=None,
+             img_ids=None, txt_ids=None, guidance=None, joint_attention_kwargs=None,
+             kv_cache=None, use_gradient_checkpointing=False,
+             use_gradient_checkpointing_offload=False):
+    """Flux2DiT forward with static skips; bound only to the attached instance.
+
+    Keep the native embeddings, modulations, block calls and KV key convention.
+    Skip before checkpointing so bypassed blocks are never invoked, including
+    during text/style prefill and backward recomputation.
+    """
+    if joint_attention_kwargs is not None:
+        joint_attention_kwargs = joint_attention_kwargs.copy()
+        joint_attention_kwargs.pop("scale", 1.0)  # Also unused by the native forward.
+    num_txt_tokens = encoder_hidden_states.shape[1]
+    timestep = timestep.to(hidden_states.dtype) * 1000
+    if guidance is not None:
+        guidance = guidance.to(hidden_states.dtype) * 1000
+    temb = self.time_guidance_embed(timestep, guidance)
+    double_stream_mod_img = self.double_stream_modulation_img(temb)
+    double_stream_mod_txt = self.double_stream_modulation_txt(temb)
+    single_stream_mod = self.single_stream_modulation(temb)[0]
+    hidden_states = self.x_embedder(hidden_states)
+    encoder_hidden_states = self.context_embedder(encoder_hidden_states)
+    if img_ids.ndim == 3:
+        img_ids = img_ids[0]
+    if txt_ids.ndim == 3:
+        txt_ids = txt_ids[0]
+    image_rotary_emb = self.pos_embed(img_ids)
+    text_rotary_emb = self.pos_embed(txt_ids)
+    concat_rotary_emb = (
+        torch.cat([text_rotary_emb[0], image_rotary_emb[0]], dim=0),
+        torch.cat([text_rotary_emb[1], image_rotary_emb[1]], dim=0),
+    )
+    for block_id, block in enumerate(self.transformer_blocks):
+        if block._layer_prune_skip:
+            continue
+        encoder_hidden_states, hidden_states = gradient_checkpoint_forward(
+            block,
+            use_gradient_checkpointing=use_gradient_checkpointing,
+            use_gradient_checkpointing_offload=use_gradient_checkpointing_offload,
+            hidden_states=hidden_states,
+            encoder_hidden_states=encoder_hidden_states,
+            temb_mod_params_img=double_stream_mod_img,
+            temb_mod_params_txt=double_stream_mod_txt,
+            image_rotary_emb=concat_rotary_emb,
+            joint_attention_kwargs=joint_attention_kwargs,
+            kv_cache=None if kv_cache is None else kv_cache.get(f"double_{block_id}"),
+        )
+    hidden_states = torch.cat([encoder_hidden_states, hidden_states], dim=1)
+    for block_id, block in enumerate(self.single_transformer_blocks):
+        if block._layer_prune_skip:
+            continue
+        hidden_states = gradient_checkpoint_forward(
+            block,
+            use_gradient_checkpointing=use_gradient_checkpointing,
+            use_gradient_checkpointing_offload=use_gradient_checkpointing_offload,
+            hidden_states=hidden_states,
+            encoder_hidden_states=None,
+            temb_mod_params=single_stream_mod,
+            image_rotary_emb=concat_rotary_emb,
+            joint_attention_kwargs=joint_attention_kwargs,
+            kv_cache=None if kv_cache is None else kv_cache.get(f"single_{block_id}"),
+        )
+    hidden_states = hidden_states[:, num_txt_tokens:]
+    hidden_states = self.norm_out(hidden_states, temb)
+    return self.proj_out(hidden_states)
+
+
 def attach_layer_prune(model, importance_path=None, target_params_b=None):
-    """Prune a DiT (or pipe.dit) in place and return its LayerPruneReport.
+    """Mark low-scored blocks for skipping and return a LayerPruneReport.
 
-    Omitting BOTH optional arguments disables the patch. Otherwise remove
-    lowest-scored whole blocks until total retained parameters <= the budget
-    (decimal billions), including shared non-block parameters. Ties follow
-    original execution order. The relative order of retained blocks never
-    changes. Existing text/style KV banks are cleared and reindexed, whether
-    the KV patch was attached before or after layer pruning.
+    Replace only this DiT instance's forward, never Flux2DiT.forward globally.
+    Omitting BOTH optional arguments disables the patch. The active parameter
+    budget (decimal billions) includes shared weights and excludes LoRA A/B.
+    Ties follow original execution order. ModuleLists, weights, state_dict keys
+    and KV keys retain their original indices. This does NOT reduce resident
+    backbone weights. Existing text/style KV banks are invalidated.
 
-    Apply to an uncompiled model before creating an optimizer. A model cannot
-    be pruned twice: reload the original to compare different budgets. The
-    report contains names/counts only; removed weights are not kept for undo.
+    Attach after initializing LoRA and before creating an optimizer: skipped
+    blocks are frozen so DDP/optimizer only track parameters used by forward.
+    Reload the original model to compare a different static mask.
     """
     if importance_path is None and target_params_b is None:
         return None
@@ -123,8 +203,8 @@ def attach_layer_prune(model, importance_path=None, target_params_b=None):
     if isinstance(target_params_b, bool) or not math.isfinite(target_params_b) or target_params_b <= 0:
         raise ValueError("target_params_b must be finite and positive")
     dit = model.dit if hasattr(model, "dit") else model
-    if not isinstance(dit, torch.nn.Module):
-        raise ValueError("Expected a DiT module or a pipeline with .dit")
+    if not isinstance(dit, Flux2DiT):
+        raise ValueError("Expected a Flux2DiT module or a pipeline with .dit")
     if hasattr(dit, "layer_prune"):
         raise ValueError("Layer pruning is already attached; reload the original model to change the budget")
     counts, shared, total = _inventory(dit)
@@ -136,49 +216,37 @@ def attach_layer_prune(model, importance_path=None, target_params_b=None):
     budget = int(Decimal(str(target_params_b)) * 1_000_000_000)
     if budget < shared:
         raise ValueError(f"Budget {budget:,} is below the unprunable shared parameters ({shared:,})")
-    remaining, removed = total, []
+    remaining, skipped = total, []
     for name in sorted(counts, key=lambda name: scores[name]):
         if remaining <= budget:
             break
-        removed.append(name)
+        skipped.append(name)
         remaining -= counts[name]
-    removed_set = set(removed)
-    kept = tuple(name for name in counts if name not in removed_set)
-    mapping = {}
-    for collection in COLLECTIONS:
-        names = [name for name in kept if name.startswith(collection + ".")]
-        mapping.update({name: f"{collection}.{i}" for i, name in enumerate(names)})
+    skipped_set = set(skipped)
+    kept = tuple(name for name in counts if name not in skipped_set)
+    original_lora = sum(p.numel() for p in dit.parameters()) - total
+    skipped_lora = sum(sum(p.numel() for p in dit.get_submodule(name).parameters()) - counts[name]
+                       for name in skipped)
     report = LayerPruneReport(
         importance_path=str(Path(importance_path).expanduser().resolve()), importance_sha256=digest,
         method=metadata.get("method"), target_params_b=float(target_params_b), target_parameters=budget,
-        original_parameters=total, shared_parameters=shared, retained_parameters=remaining,
-        kept_layers=kept, removed_layers=tuple(removed), original_to_pruned=mapping,
-        layer_parameters=counts, layer_scores=scores)
-    # All validation/selection happens above. Allocate both replacement lists
-    # before mutation, retaining only kept modules, never a backup of originals.
-    replacements = {
-        collection: torch.nn.ModuleList([
-            block for i, block in enumerate(getattr(dit, collection))
-            if f"{collection}.{i}" not in removed_set
-        ]) for collection in COLLECTIONS
-    }
+        original_parameters=total, shared_parameters=shared, active_parameters=remaining,
+        kept_layers=kept, skipped_layers=tuple(skipped),
+        layer_parameters=counts, layer_scores=scores,
+        original_lora_parameters=original_lora, active_lora_parameters=original_lora - skipped_lora)
+    # Validation/selection is complete. No modules or parameters are replaced.
     controller = getattr(model, "style_kv_cache", None) or getattr(dit, "_style_kv_cache_controller", None)
     if controller is not None:
         controller.clear()
-    for collection, blocks in replacements.items():
-        # Preserve the container's training flag as well as its children's.
-        blocks.training = getattr(dit, collection).training
-        setattr(dit, collection, blocks)
-    for kind, collection in zip(("double", "single"), COLLECTIONS):
-        for index, block in enumerate(getattr(dit, collection)):
-            if hasattr(block.attn, "_style_kv_key"):
-                block.attn._style_kv_key = f"{kind}_{index}"
+    for name in counts:
+        block = dit.get_submodule(name)
+        block._layer_prune_skip = name in skipped_set
+        if block._layer_prune_skip:
+            block.requires_grad_(False)
+            for parameter in block.parameters():
+                parameter.grad = None
+    dit.forward = MethodType(_forward, dit)
     dit.layer_prune = report
     if model is not dit:
         model.layer_prune = report
-    # Patched attention methods hold self-references; collect the removed
-    # modules' cycles and release unused CUDA allocator pages after pruning.
-    gc.collect()
-    if any(p.is_cuda for p in dit.parameters()):
-        torch.cuda.empty_cache()
     return report

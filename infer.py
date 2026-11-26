@@ -43,9 +43,9 @@ def parser():
     p.add_argument("--style-kv-mode", choices=("off", "isolated", "cached"), default=None,
                    help="Joint text/style attention (CFG 1); default: cached with layer pruning, off otherwise")
     p.add_argument("--layer-prune-scores", type=Path,
-                   help="Enable static whole-layer pruning using Amber/TinyFusion importance .safetensors")
+                   help="Skip low-scored blocks using Amber/TinyFusion importance .safetensors; preserve layer IDs")
     p.add_argument("--target-params-b", type=float,
-                   help="Retained DiT parameter upper bound in billions; requires --layer-prune-scores")
+                   help="Active DiT base parameters in billions; all weights stay loaded. Requires --layer-prune-scores")
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--steps", type=int, default=4)
     p.add_argument("--cfg", type=float, default=1.0)
@@ -152,7 +152,7 @@ def main(argv=None):
                      "lora_sha256": sha256_file(args.lora_path) if args.lora_path else None,
                      "model_identity": local_model_identity(args.model_path), "runtime": runtime_versions(),
                      "implementation": {name: sha256_file(root / name) for name in (
-                         "infer.py", "eval/generate.py", "eval/common.py", "diffsynth/pipelines/flux2_image.py", "fixed_prompt.py", "image_sizes.py", "inference_profile.py", "patch_style_kv_cache.py", "patch_layer_prune.py")}}
+                         "infer.py", "eval/generate.py", "eval/common.py", "diffsynth/pipelines/flux2_image.py", "diffsynth/models/flux2_dit.py", "fixed_prompt.py", "image_sizes.py", "inference_profile.py", "patch_style_kv_cache.py", "patch_layer_prune.py")}}
     identity = fingerprint(specification)
     config_path = args.output_dir / "infer_config.json"
     if config_path.exists():
@@ -187,9 +187,9 @@ def main(argv=None):
         # make_pipeline/make_cached_pipeline already fused the original-index LoRA.
         prune_report = attach_layer_prune(pipe, args.layer_prune_scores, args.target_params_b)
         write_json(args.output_dir / "layer_prune.json", prune_report.stats())
-        print(f"Layer pruning: {prune_report.original_parameters / 1e9:.4f} B -> "
-              f"{prune_report.retained_parameters / 1e9:.4f} B "
-              f"(budget {args.target_params_b:g} B); kept {len(prune_report.kept_layers)} / "
+        print(f"Layer skipping: {prune_report.active_parameters / 1e9:.4f} B active / "
+              f"{prune_report.original_parameters / 1e9:.4f} B loaded "
+              f"(budget {args.target_params_b:g} B); active {len(prune_report.kept_layers)} / "
               f"{len(prune_report.layer_scores)} layers.", flush=True)
     style_controller = None
     if args.style_kv_mode != "off":

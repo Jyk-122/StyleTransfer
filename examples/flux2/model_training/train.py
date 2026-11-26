@@ -1,5 +1,7 @@
 import torch, os, argparse, accelerate
 import sys
+import json
+import math
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
@@ -32,9 +34,25 @@ class Flux2ImageTrainingModule(DiffusionTrainingModule):
         task="sft",
         prompt_embedding_path=None,
         reference_sizes=None,
-        style_kv_mode="off",
+        style_kv_mode=None,
+        layer_prune_scores=None, target_params_b=None,
     ):
         super().__init__()
+        pruning = layer_prune_scores is not None or target_params_b is not None
+        if pruning:
+            if layer_prune_scores is None or target_params_b is None:
+                raise ValueError("Layer pruning requires both --layer-prune-scores and --target-params-b")
+            if isinstance(target_params_b, bool) or not math.isfinite(target_params_b) or target_params_b <= 0:
+                raise ValueError("--target-params-b must be finite and positive")
+            if style_kv_mode == "off":
+                raise ValueError("Layer-pruned training requires text_style_kvcache: --style-kv-mode isolated")
+            if lora_base_model != "dit" or trainable_models:
+                raise ValueError("Layer-pruned training requires --lora_base_model dit with a frozen backbone")
+            if preset_lora_path is not None or resume_from_checkpoint is not None or enable_lora_hot_loading:
+                raise ValueError("Layer-pruned training uses one trainable LoRA initialized by --lora_checkpoint; "
+                                 "do not combine it with preset_lora_path, resume_from_checkpoint or LoRA hot loading")
+        if style_kv_mode is None:
+            style_kv_mode = "isolated" if pruning else "off"
         if style_kv_mode not in ("off", "isolated") or (style_kv_mode != "off" and task != "sft"):
             raise ValueError("Style KV training supports --style-kv-mode isolated with raw-image sft only")
         if style_kv_mode != "off" and "edit_image" not in (extra_inputs or "").split(","):
@@ -66,12 +84,22 @@ class Flux2ImageTrainingModule(DiffusionTrainingModule):
         if enable_lora_hot_loading: self.pipe.dit = self.pipe.enable_lora_hot_loading(self.pipe.dit)
 
         # Training mode
+        # Initialize the one LoRA on the full model using the existing loader.
         self.switch_pipe_to_training_mode(
             self.pipe, trainable_models,
             lora_base_model, lora_target_modules, lora_rank, lora_checkpoint,
             preset_lora_path, preset_lora_model,
             task=task,
         )
+        from patch_layer_prune import attach_layer_prune
+        self.layer_prune = attach_layer_prune(self.pipe, layer_prune_scores, target_params_b)
+        if self.layer_prune is not None:
+            if not any(p.requires_grad for p in self.pipe.dit.parameters()):
+                raise ValueError("Layer skipping left no trainable LoRA targets; increase the budget or adjust targets")
+            print(f"Layer skipping: {self.layer_prune.active_parameters:,} active / "
+                  f"{self.layer_prune.original_parameters:,} loaded base parameters; "
+                  f"{len(self.layer_prune.kept_layers)} active layers, "
+                  f"{self.layer_prune.active_lora_parameters:,} trainable LoRA parameters")
         if style_kv_mode != "off":
             from patch_style_kv_cache import attach_style_kv_cache
             attach_style_kv_cache(self.pipe, style_kv_mode)
@@ -90,6 +118,20 @@ class Flux2ImageTrainingModule(DiffusionTrainingModule):
             "direct_distill": lambda pipe, inputs_shared, inputs_posi, inputs_nega: DirectDistillLoss(pipe, **inputs_shared, **inputs_posi),
             "direct_distill:train": lambda pipe, inputs_shared, inputs_posi, inputs_nega: DirectDistillLoss(pipe, **inputs_shared, **inputs_posi),
         }
+
+    def save_layer_prune_report(self, output_path):
+        """Call on the main process before training, alongside training_args.json."""
+        if self.layer_prune is None:
+            return
+        path = Path(output_path) / "layer_prune.json"
+        report = {**self.layer_prune.stats(), "lora_layer_indices": "original", "style_kv_mode": "isolated"}
+        if path.exists():
+            previous = json.loads(path.read_text(encoding="utf-8"))
+            for key in ("mode", "importance_sha256", "target_parameters", "active_parameters"):
+                if previous.get(key) != report[key]:
+                    raise ValueError(f"Existing {path} uses a different pruning setup; use a separate --output_path")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
     def get_pipeline_inputs(self, data):
         prompt = data["prompt"] if self.fixed_prompt_text is None else data.get("prompt", self.fixed_prompt_text)
@@ -134,8 +176,12 @@ def flux2_parser():
     parser = add_reference_size_arguments(parser)
     parser.add_argument("--tokenizer_path", type=str, default=None, help="Path to tokenizer.")
     parser.add_argument("--prompt_embedding_path", type=str, default=None, help="Fixed Klein-4B prompt cache; skip text encoder and tokenizer.")
-    parser.add_argument("--style-kv-mode", "--style_kv_mode", choices=("off", "isolated"), default="off",
-                        help="Train joint text/style attention isolated from generated/content tokens; retain all gradients.")
+    parser.add_argument("--style-kv-mode", "--style_kv_mode", choices=("off", "isolated"), default=None,
+                        help="Joint text/style isolation with gradients. Defaults to isolated when pruning, otherwise off.")
+    parser.add_argument("--layer-prune-scores", "--layer_prune_scores", type=str, default=None,
+                        help="Amber/TinyFusion importance .safetensors; skip low-scored blocks without changing layer IDs.")
+    parser.add_argument("--target-params-b", "--target_params_b", type=float, default=None,
+                        help="Active DiT base parameter budget in billions; all weights stay loaded. Requires --layer-prune-scores.")
     parser.add_argument("--initialize_model_on_cpu", default=False, action="store_true", help="Whether to initialize models on CPU.")
     return parser
 
@@ -180,6 +226,8 @@ if __name__ == "__main__":
         prompt_embedding_path=args.prompt_embedding_path,
         reference_sizes=reference_size_settings(args),
         style_kv_mode=args.style_kv_mode,
+        layer_prune_scores=args.layer_prune_scores,
+        target_params_b=args.target_params_b,
         trainable_models=args.trainable_models,
         lora_base_model=args.lora_base_model,
         lora_target_modules=args.lora_target_modules,
@@ -200,6 +248,8 @@ if __name__ == "__main__":
         task=args.task,
         device="cpu" if (args.initialize_model_on_cpu or args.enable_model_cpu_offload) else accelerator.device,
     )
+    if accelerator.is_main_process:
+        model.save_layer_prune_report(args.output_path)
     model_logger = ModelLogger(
         args.output_path,
         remove_prefix_in_ckpt=args.remove_prefix_in_ckpt,

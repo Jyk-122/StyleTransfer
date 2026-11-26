@@ -1,6 +1,11 @@
 # Independent sizes, for example:
 # bash train.sh --height 768 --width 768 --content-height 1024 --content-width 1024 --style-height 512 --style-width 512
 # Omit the new reference flags to keep the previous preprocessing behavior.
+# Static layer skipping (weights/IDs stay intact) + continuation of the SAME LoRA:
+# bash train.sh --lora_checkpoint /path/to/style_lora.safetensors \
+#   --layer-prune-scores /path/to/layer_score_amber.safetensors --target-params-b 2.0 \
+#   --output_path ./models/style_transfer/amber_2b
+# For TinyFusion, change the score file and use a separate output_path.
 # DIFFSYNTH_ATTENTION_IMPLEMENTATION=flash_attention_2 \
 DIFFSYNTH_SKIP_DOWNLOAD=true \
 CUDA_VISIBLE_DEVICES=0,1 \
