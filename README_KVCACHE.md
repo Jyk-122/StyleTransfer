@@ -1,7 +1,9 @@
 # 文本 + 风格联合逐层 KV cache
 
 当前支持 FLUX.2-klein-4B、batch 1、CFG 1，参考图顺序为 `[content, style]`。
-新增逻辑在项目根目录 `style_kv_cache.py`，通过实例级适配接入现有 DiT；没有修改 `diffsynth/` 源文件、模型层数、宽度或参数名。
+新增逻辑在项目根目录 `patch_style_kv_cache.py`，通过实例级适配接入现有 DiT；没有修改 `diffsynth/` 源文件、模型层数、宽度或参数名。
+
+模块已从 `style_kv_cache.py` 统一改名为 `patch_style_kv_cache.py`；函数名 `attach_style_kv_cache`、运行时属性和 CLI 参数保持不变。与静态剪层的组合使用见 [README_PATCHES.md](README_PATCHES.md)。剪层补丁会自动清空已有 KV 并重排保留层的缓存键。
 
 ## 三种模式
 

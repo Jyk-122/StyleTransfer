@@ -73,7 +73,7 @@ class Flux2ImageTrainingModule(DiffusionTrainingModule):
             task=task,
         )
         if style_kv_mode != "off":
-            from style_kv_cache import attach_style_kv_cache
+            from patch_style_kv_cache import attach_style_kv_cache
             attach_style_kv_cache(self.pipe, style_kv_mode)
 
         # Other configs

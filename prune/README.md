@@ -134,7 +134,19 @@ for name in sorted(metadata["layer_order"], key=lambda name: scores[name].item()
 
 metadata 还包括方法、原始层顺序、每层/共享参数量、LoRA 与数据哈希、输入和预处理设置、KV 模式、采样步数、seed 等。参数量只统计 DiT，不包括 VAE、文本编码器、激活或 KV 存储。
 
-单层排名不能保证多层组合损失可加。这个目录完成的是**评分与排序依据的导出**；实际删除模块、导出仅含保留参数的模型，以及固定结构后的 LoRA 恢复训练属于下一步。
+单层排名不能保证多层组合损失可加。这个目录完成的是**评分与排序依据的导出**；现在可以用根目录的 `patch_layer_prune.py` 根据评分实际删除模块，详见 [补丁接口与推理使用说明](../README_PATCHES.md)。固定结构后的 LoRA 恢复训练仍需另外进行。
+
+已有评分文件可直接传给推理入口，无需重新评分：
+
+```bash
+python infer.py \
+  --layer-prune-scores /path/to/layer_score_amber.safetensors \
+  --target-params-b 2.0 \
+  --style-kv-mode cached \
+  --output-dir prune/results/amber_2b_images
+```
+
+其余模型、LoRA、参考图、尺寸参数沿用当前推理设置。换成 `layer_score_tinyfusion.safetensors` 即使用该排名。预算包含共享 DiT 参数，实际保留参数量不超过预算；输出目录中的 `layer_prune.json` 记录实际层集合、参数量和重编号映射。
 
 ## 本地验证
 

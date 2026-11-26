@@ -40,8 +40,12 @@ def parser():
     p.add_argument("--warmup-runs", type=int, default=0, help="Warmup calls excluded from timing; use 1+ for comparisons")
     p.add_argument("--profile-components", action="store_true",
                    help="Time VAE, DiT (KV construction/cached compute/regular), decode and total; estimate style VAE cache savings")
-    p.add_argument("--style-kv-mode", choices=("off", "isolated", "cached"), default="off",
-                   help="Joint text/style attention: isolated recomputes; cached reuses per-timestep KV across content images (CFG 1)")
+    p.add_argument("--style-kv-mode", choices=("off", "isolated", "cached"), default=None,
+                   help="Joint text/style attention (CFG 1); default: cached with layer pruning, off otherwise")
+    p.add_argument("--layer-prune-scores", type=Path,
+                   help="Enable static whole-layer pruning using Amber/TinyFusion importance .safetensors")
+    p.add_argument("--target-params-b", type=float,
+                   help="Retained DiT parameter upper bound in billions; requires --layer-prune-scores")
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--steps", type=int, default=4)
     p.add_argument("--cfg", type=float, default=1.0)
@@ -56,12 +60,16 @@ def parser():
 
 def build_cases(args):
     reference_sizes = reference_size_settings(args)
+    style_kv_mode = args.style_kv_mode or ("cached" if args.layer_prune_scores else "off")
     settings = {key: getattr(args, key) for key in ("alpha", "seed", "steps", "cfg", "height", "width", "dtype", "device")}
     settings.update(model_path=str(args.model_path), lora_path=str(args.lora_path) if args.lora_path else None,
                     alpha=args.alpha if args.lora_path else 0.0, output_format="raw_png",
                     profile_components=args.profile_components,
-                    style_kv_mode=args.style_kv_mode,
-                    style_kv_scope="text_style" if args.style_kv_mode != "off" else None,
+                    style_kv_mode=style_kv_mode,
+                    style_kv_scope="text_style" if style_kv_mode != "off" else None,
+                    layer_prune={"importance_path": str(args.layer_prune_scores),
+                                 "importance_sha256": sha256_file(args.layer_prune_scores),
+                                 "target_params_b": args.target_params_b} if args.layer_prune_scores else None,
                     edit_image_auto_resize=reference_sizes is None, reference_sizes=reference_sizes,
                     embedded_guidance=4.0, rand_device="cpu")
     cases = []
@@ -99,6 +107,17 @@ def save_outputs(output_dir, row, content, style, result, size):
 
 def main(argv=None):
     args = parser().parse_args(argv)
+    if (args.layer_prune_scores is None) != (args.target_params_b is None):
+        raise ValueError("Use --layer-prune-scores and --target-params-b together")
+    args.style_kv_mode = args.style_kv_mode or ("cached" if args.layer_prune_scores else "off")
+    if args.layer_prune_scores is not None:
+        from patch_layer_prune import read_layer_importance, attach_layer_prune
+        if not math.isfinite(args.target_params_b) or args.target_params_b <= 0:
+            raise ValueError("--target-params-b must be finite and positive")
+        if args.style_kv_mode == "off":
+            raise ValueError("Layer pruning requires text_style_kvcache: use --style-kv-mode cached or isolated")
+        args.layer_prune_scores = args.layer_prune_scores.expanduser().resolve()
+        read_layer_importance(args.layer_prune_scores)  # Validate the score artifact before loading models.
     reference_sizes = reference_size_settings(args)
     cache = None
     if args.prompt_embedding_path is not None:
@@ -133,7 +152,7 @@ def main(argv=None):
                      "lora_sha256": sha256_file(args.lora_path) if args.lora_path else None,
                      "model_identity": local_model_identity(args.model_path), "runtime": runtime_versions(),
                      "implementation": {name: sha256_file(root / name) for name in (
-                         "infer.py", "eval/generate.py", "eval/common.py", "diffsynth/pipelines/flux2_image.py", "fixed_prompt.py", "image_sizes.py", "inference_profile.py", "style_kv_cache.py")}}
+                         "infer.py", "eval/generate.py", "eval/common.py", "diffsynth/pipelines/flux2_image.py", "fixed_prompt.py", "image_sizes.py", "inference_profile.py", "patch_style_kv_cache.py", "patch_layer_prune.py")}}
     identity = fingerprint(specification)
     config_path = args.output_dir / "infer_config.json"
     if config_path.exists():
@@ -163,9 +182,18 @@ def main(argv=None):
     import torch
     load_start = time.perf_counter()
     pipe = make_cached_pipeline(args, cache) if cache is not None else make_pipeline(args)
+    prune_report = None
+    if args.layer_prune_scores is not None:
+        # make_pipeline/make_cached_pipeline already fused the original-index LoRA.
+        prune_report = attach_layer_prune(pipe, args.layer_prune_scores, args.target_params_b)
+        write_json(args.output_dir / "layer_prune.json", prune_report.stats())
+        print(f"Layer pruning: {prune_report.original_parameters / 1e9:.4f} B -> "
+              f"{prune_report.retained_parameters / 1e9:.4f} B "
+              f"(budget {args.target_params_b:g} B); kept {len(prune_report.kept_layers)} / "
+              f"{len(prune_report.layer_scores)} layers.", flush=True)
     style_controller = None
     if args.style_kv_mode != "off":
-        from style_kv_cache import attach_style_kv_cache
+        from patch_style_kv_cache import attach_style_kv_cache
         style_controller = attach_style_kv_cache(pipe, args.style_kv_mode)
     if args.device.startswith("cuda"):
         torch.cuda.synchronize(args.device)
@@ -239,6 +267,7 @@ def main(argv=None):
         "mean_pipeline_seconds": statistics.mean(times) if times else None,
         "median_pipeline_seconds": statistics.median(times) if times else None,
         "component_profile": component_report,
+        "layer_prune": prune_report.stats() if prune_report is not None else None,
         "style_kv_cache": {"mode": args.style_kv_mode, "scope": "text_style", "samples": style_kv_samples,
                            "cold_pairs": cold_kv_pairs, "warm_pairs": len(warm_kv_times),
                            "mean_warm_pipeline_seconds": statistics.mean(warm_kv_times) if warm_kv_times else None},

@@ -17,7 +17,7 @@ from eval.generate import make_pipeline
 from fixed_prompt import DEFAULT_PROMPT, load_prompt_cache, make_cached_pipeline
 from image_sizes import (add_reference_size_arguments, prepare_reference_images,
                          reference_size_settings, validate_height_width)
-from style_kv_cache import attach_style_kv_cache
+from patch_style_kv_cache import attach_style_kv_cache
 
 
 def common_parser(description):
