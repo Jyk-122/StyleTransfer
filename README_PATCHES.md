@@ -143,7 +143,17 @@ bash train.sh \
 
 每个 `step-*.safetensors` 同时包含更新后的同一组 LoRA 和 `token_prune_routers.*` 权重；不另加第二组 LoRA。`train.sh` 原有的 `--remove_prefix_in_ckpt pipe.dit.` 保持不变；直接运行训练入口时，token 模式也默认使用这个前缀设置，保证文件可直接加载。继续训练直接把该合并 checkpoint 传入 `--lora_checkpoint`，router 一起恢复。此参数初始化权重，不恢复 optimizer/步数。输出目录另有 `token_prune.json`，记录目标比例、损失权重和 router 配置。
 
-训练日志保留总 `loss`，增加 `task_loss`、`token_prune/budget_loss`、`token_prune/weighted_budget_loss`、`token_prune/keep_ratio`、`token_prune/argmax_keep_ratio` 和目标比例。**Gumbel 采样的保留率与确定性 argmax 保留率可能不同**；后者在训练 hidden state 上统计，用于诊断，正式推理仍需实测。不能只看训练预算 loss 达标就认定推理已经达到同样比例。
+训练入口通过根目录 `training_logging.py` 显示和记录指标，未修改 `diffsynth/`。主进程的进度条会显示例如 `loss=0.1234, keep_ratio=0.9200`；`loss` 是任务损失加上保留率约束项后的总损失，多卡时取各卡均值；`keep_ratio` 是当前 microbatch 全部卡、所有层、四类原始 token 的实际保留率（0.92 表示保留 92%，剪去 8%），来自预算损失中的全局统计。多卡只显示一个进度条。
+
+TensorBoard 同步记录顶层 `loss`、`keep_ratio`，并保留 `task_loss`、`token_prune/budget_loss`、`token_prune/weighted_budget_loss`、`token_prune/keep_ratio`、`token_prune/argmax_keep_ratio` 和目标比例。`train.sh` 已包含 `--enable_tensorboard_log`；直接运行训练入口时需带上这个开关。日志目录在启动时打印，位于本次 `--output_path` 下：
+
+```bash
+tensorboard --logdir ./models/style_transfer/token_keep08/tensorboard_log
+```
+
+第一步完成后立即刷新 event 文件，随后在距离上次刷新至少 5 秒的已完成 microbatch 上再次刷新，无需等到保存 checkpoint。进度条、日志 step、`save_steps` 和 checkpoint 命名仍沿用 microbatch 计数，梯度累积不改变这个口径。更新代码后需重新启动训练进程才会使用新的显示逻辑。
+
+**Gumbel 采样的保留率与确定性 argmax 保留率可能不同**；后者在训练 hidden state 上统计，用于诊断，正式推理仍需实测。不能只看训练预算 loss 达标就认定推理已经达到同样比例。
 
 在原推理命令中传入同一个合并 checkpoint，并增加开关：
 

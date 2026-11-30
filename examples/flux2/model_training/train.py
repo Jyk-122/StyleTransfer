@@ -10,6 +10,7 @@ from image_sizes import (add_reference_size_arguments, reference_size_settings,
 from diffsynth.core import UnifiedDataset
 from diffsynth.pipelines.flux2_image import Flux2ImagePipeline, ModelConfig
 from diffsynth.diffusion import *
+from training_logging import TrainingModelLogger as TokenPruneModelLogger, launch_training_task_with_logging
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
 
 
@@ -204,17 +205,6 @@ class Flux2ImageTrainingModule(DiffusionTrainingModule):
         return loss
 
 
-class TokenPruneModelLogger(ModelLogger):
-    """Keep upstream checkpointing; export_trainable_state_dict includes routers."""
-    def on_step_end(self, accelerator, model, save_steps=None, **kwargs):
-        super().on_step_end(accelerator, model, save_steps=save_steps, **kwargs)
-        if accelerator.is_main_process:
-            metrics = accelerator.unwrap_model(model).token_prune_metrics
-            for key, value in metrics.items():
-                for logger in self.loggers:
-                    logger.log(key, value, self.num_steps)
-
-
 def flux2_parser():
     parser = argparse.ArgumentParser(description="Simple example of a training script.")
     parser = add_general_config(parser)
@@ -334,9 +324,9 @@ if __name__ == "__main__":
     launcher_map = {
         "sft:data_process": launch_data_process_task,
         "direct_distill:data_process": launch_data_process_task,
-        "sft": launch_training_task,
-        "sft:train": launch_training_task,
-        "direct_distill": launch_training_task,
-        "direct_distill:train": launch_training_task,
+        "sft": launch_training_task_with_logging,
+        "sft:train": launch_training_task_with_logging,
+        "direct_distill": launch_training_task_with_logging,
+        "direct_distill:train": launch_training_task_with_logging,
     }
     launcher_map[args.task](accelerator, dataset, model, model_logger, args=args)

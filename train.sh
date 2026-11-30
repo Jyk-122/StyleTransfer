@@ -13,6 +13,8 @@
 #   --output_path ./models/style_transfer/token_keep08
 # Saved step-*.safetensors contain LoRA + routers. Pass that file to infer.py
 # with --token-prune --style-kv-mode cached; do not use layer-prune flags together.
+# Progress shows loss / keep_ratio. TensorBoard uses the same scalar names:
+# tensorboard --logdir <output_path>/tensorboard_log
 # DIFFSYNTH_ATTENTION_IMPLEMENTATION=flash_attention_2 \
 DIFFSYNTH_SKIP_DOWNLOAD=true \
 CUDA_VISIBLE_DEVICES=0,1 \
