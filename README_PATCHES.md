@@ -117,7 +117,7 @@ text/style 在每层预填充之前过 router，**K 和 V 使用完全相同的�
 
 gather 的整数索引不可导。任务 loss 通过选中输出的 `g`（以及条件 V 的 `g`）更新 router；未选中 token 的本层决策没有完整的任务梯度，由 Gumbel 探索及保留率约束提供训练信号。这是 straight-through 近似，不等于全量计算的精确梯度。
 
-约束统计所有层、全部四类**原始 token** 的 gate，包含被丢弃的零值；对总数求一个全局平均，不分别限制每层：
+默认的全局约束统计所有层、全部四类**原始 token** 的 gate，包含被丢弃的零值；对总数求一个全局平均，不分别限制每层：
 
 ```text
 r = sum(g) / 原始 token-layer 总数
@@ -125,6 +125,18 @@ loss = task_loss + budget_weight * (r - keep_ratio)^2
 ```
 
 DDP 在每次 forward 中对各卡的 gate 总和、token 总数做归约，再计算约束。梯度累积沿用现有入口，对各 microbatch 的 loss 累积；不是先合并整个累积窗口的 gate 再平方。动态路由可能导致部分 LoRA 当步未使用，因此入口自动开启 DDP `find_unused_parameters`。
+
+同时始终分别统计 `content_output` 和 `text_style` 两组的保留率、剪枝率：每组均用**该组在所有层、所有卡上的原始 token 数**作分母，先对组内保留数和原始数 all-reduce，再相除。剪枝率为 `1 - keep_ratio`；不会用两组简单平均代替全局保留率，也不会把各卡不同长度序列的比例简单平均。
+
+可以选用两个独立的预算约束，避免一组过度剪枝、另一组保留过多时互相抵消：
+
+```text
+r_co = sum(g_content_output) / 原始 content/output token-layer 总数
+r_ts = sum(g_text_style)     / 原始 text/style token-layer 总数
+loss = task_loss + lambda_co * (r_co - target_co)^2 + lambda_ts * (r_ts - target_ts)^2
+```
+
+这时两项分组损失**替代全局 ratio 损失**，不额外叠加全局约束。组内仍跨所有层统计，不单独约束每一层。分组权重直接乘各自损失，不再按组内 token 数占比加权；因此若两组偏差相同、两组权重都为 1，两项相加的约束强度是原先单个全局平方损失的两倍。
 
 训练示例（保留其他实际服务器配置）：
 
@@ -141,11 +153,35 @@ bash train.sh \
 
 `keep-ratio` 是目标**保留比例**，0.8 表示期望保留 80% 的 token-layer 计算机会。它不是参数量、精确 FLOPs 或耗时比例。`temperature` 调节训练时的梯度近似；`initial-keep-probability` 只用于新 router 初始化。LoRA rank/目标模块须与初始化 checkpoint 一致。
 
+若先只观察两组统计，沿用上面的全局命令即可。若要分别约束，用以下两个目标替换 `--token-prune-keep-ratio`。下面只演示参数设置，数值不是已验证的最佳配置：
+
+```bash
+bash train.sh \
+  --lora_checkpoint /path/to/current_style_lora.safetensors \
+  --token-prune-content-output-keep-ratio 0.8 \
+  --token-prune-text-style-keep-ratio 0.95 \
+  --token-prune-content-output-budget-weight 1.0 \
+  --token-prune-text-style-budget-weight 1.0 \
+  --gradient_accumulation_steps 4 \
+  --output_path ./models/style_transfer/token_co08_ts095
+```
+
+两个分组目标必须同时设置，不能再同时传全局 `--token-prune-keep-ratio`。分组权重可省略，分别继承 `--token-prune-budget-weight`（默认 1）；传入各组权重时直接使用该值，不再乘一次公共权重。独立损失仍是软约束，不保证每一步严格达到目标。
+
+这两组 token 的运行成本不同：缓存命中时，剪 content/output 会减少当前 block 的投影、查询 attention 和 MLP 计算；剪 text/style 主要缩短缓存 K/V，减少当前 attention 读取的条件序列，冷启动时还会影响条件分支预计算。分组统计与分组损失便于分别控制二者，依然不等同于 FLOPs 或时延估算。
+
 每个 `step-*.safetensors` 同时包含更新后的同一组 LoRA 和 `token_prune_routers.*` 权重；不另加第二组 LoRA。`train.sh` 原有的 `--remove_prefix_in_ckpt pipe.dit.` 保持不变；直接运行训练入口时，token 模式也默认使用这个前缀设置，保证文件可直接加载。继续训练直接把该合并 checkpoint 传入 `--lora_checkpoint`，router 一起恢复。此参数初始化权重，不恢复 optimizer/步数。输出目录另有 `token_prune.json`，记录目标比例、损失权重和 router 配置。
 
-训练入口通过根目录 `training_logging.py` 显示和记录指标，未修改 `diffsynth/`。主进程的进度条会显示例如 `loss=0.1234, keep_ratio=0.9200`；`loss` 是任务损失加上保留率约束项后的总损失，多卡时取各卡均值；`keep_ratio` 是当前 microbatch 全部卡、所有层、四类原始 token 的实际保留率（0.92 表示保留 92%，剪去 8%），来自预算损失中的全局统计。多卡只显示一个进度条。
+训练入口通过根目录 `training_logging.py` 显示和记录指标，未修改 `diffsynth/`。主进程的进度条会显示例如 `loss=0.1234, co_prune=0.2000, ts_prune=0.0500`，表示 content/output 剪去 20%，text/style 剪去 5%。`loss` 是任务损失加上所选预算约束项后的总损失，多卡时取各卡均值。多卡只显示一个进度条。
 
 TensorBoard 同步记录顶层 `loss`、`keep_ratio`，并保留 `task_loss`、`token_prune/budget_loss`、`token_prune/weighted_budget_loss`、`token_prune/keep_ratio`、`token_prune/argmax_keep_ratio` 和目标比例。`train.sh` 已包含 `--enable_tensorboard_log`；直接运行训练入口时需带上这个开关。日志目录在启动时打印，位于本次 `--output_path` 下：
+
+| 分组 | 保留率 tag | 剪枝率 tag | pbar |
+| --- | --- | --- | --- |
+| content/output | `content_output/keep_ratio` | `content_output/prune_ratio` | `co_prune` |
+| text/style | `text_style/keep_ratio` | `text_style/prune_ratio` | `ts_prune` |
+
+同样的两组指标也保存在 `token_prune/<分组>/` 下，该处还记录各组 `argmax_keep_ratio`。分组约束模式另记录各组的 `target_keep_ratio`、`budget_loss` 和 `weighted_budget_loss`；此时总 `token_prune/budget_loss` 是两项未加权损失之和，总 `weighted_budget_loss` 是各组加权后的和。全局模式保留原损失定义，并仅增加分组观测，不改变训练目标。顶层 `keep_ratio` 始终是按原始 token 数加权的全局保留率。
 
 ```bash
 tensorboard --logdir ./models/style_transfer/token_keep08/tensorboard_log
@@ -165,7 +201,7 @@ python infer.py \
   --output-dir ./datasets/outputs/token_keep08
 ```
 
-推理 router 使用确定性 argmax，不再采样。没有推理 top-k 配额，也不会根据训练目标比例重新挑选 token。`--alpha` 只缩放 LoRA，不缩放 router；保存/回载一致性使用 alpha=1，改变 LoRA 强度后要重新评估路由比例和质量。`infer_state.json` / `timing.json` 记录每张图最后一个 DiT 去噪时间步的各层保留数，包含该时间步缓存中的 text/style；冷缓存/热缓存计时继续分开记录。完整基模权重仍驻留，实际延迟还受 router、gather/scatter 开销及注意力后端影响。
+推理 router 使用确定性 argmax，不再采样。没有推理 top-k 配额，也不会根据训练目标比例重新挑选 token。`--alpha` 只缩放 LoRA，不缩放 router；保存/回载一致性使用 alpha=1，改变 LoRA 强度后要重新评估路由比例和质量。`infer_state.json` / `timing.json` 记录每张图最后一个 DiT 去噪时间步的各层保留数，并在 `groups.content_output`、`groups.text_style` 中分别记录原始数、保留数、保留率及剪枝率。缓存模式下，text/style 保留数从**当前时间步**的实际 K/V bank 读取，分母仍是该组原始 token 数；冷缓存/热缓存计时继续分开记录。完整基模权重仍驻留，实际延迟还受 router、gather/scatter 开销及注意力后端影响。
 
 Python 接入：
 
@@ -176,7 +212,12 @@ from patch_token_prune import attach_token_prune
 # 训练：pipe 已初始化同一组 LoRA；checkpoint 可为普通 LoRA 或 LoRA+router。
 attach_style_kv_cache(pipe, "isolated")
 controller = attach_token_prune(pipe, keep_ratio=0.8, checkpoint=lora_checkpoint, trainable=True)
-# 正常 forward 后，由训练入口将 controller.budget_loss()[0] 乘 budget_weight 加入任务 loss。
+# 正常 forward 后，由训练入口调用 controller.budget_loss()，
+# 再把 controller.weighted_budget_loss 加入任务 loss（兼容全局或分组预算）。
+
+# 分组训练则不传 keep_ratio，改传：
+# content_output_keep_ratio=0.8, text_style_keep_ratio=0.95,
+# content_output_budget_weight=1.0, text_style_budget_weight=1.0
 
 # 推理：重新加载 pipe，并用原有 pipe.load_lora 加载同一个合并 checkpoint。
 # attach_style_kv_cache(pipe, "cached")

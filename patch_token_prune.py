@@ -23,15 +23,31 @@ from diffsynth.models.flux2_dit import (
 
 
 ROUTER_PREFIX = "token_prune_routers."
+TOKEN_GROUPS = ("content_output", "text_style")
 
 
 def validate_token_prune_options(keep_ratio, budget_weight=1.0, temperature=1.0,
-                                 initial_keep_probability=0.95):
-    for name, value in (("keep_ratio", keep_ratio), ("budget_weight", budget_weight),
-                        ("temperature", temperature), ("initial_keep_probability", initial_keep_probability)):
+                                 initial_keep_probability=0.95, *,
+                                 content_output_keep_ratio=None, text_style_keep_ratio=None,
+                                 content_output_budget_weight=None, text_style_budget_weight=None):
+    grouped = content_output_keep_ratio is not None or text_style_keep_ratio is not None
+    if grouped:
+        if content_output_keep_ratio is None or text_style_keep_ratio is None:
+            raise ValueError("Provide both content_output_keep_ratio and text_style_keep_ratio for grouped budgets")
+        if keep_ratio is not None:
+            raise ValueError("Choose the global keep_ratio OR both group keep ratios; do not combine them")
+    elif content_output_budget_weight is not None or text_style_budget_weight is not None:
+        raise ValueError("Group budget weights require both group keep ratios")
+    ratios = (("content_output_keep_ratio", content_output_keep_ratio), ("text_style_keep_ratio", text_style_keep_ratio)) \
+        if grouped else (("keep_ratio", 1.0 if keep_ratio is None else keep_ratio),)
+    weights = (("budget_weight", budget_weight),) + tuple(
+        (name, value) for name, value in (("content_output_budget_weight", content_output_budget_weight),
+                                         ("text_style_budget_weight", text_style_budget_weight)) if value is not None)
+    for name, value in (*ratios, *weights, ("temperature", temperature),
+                        ("initial_keep_probability", initial_keep_probability)):
         if isinstance(value, bool) or not isinstance(value, (float, int)) or not math.isfinite(value):
             raise ValueError(f"Token pruning {name} must be a finite number")
-    if not 0 < keep_ratio <= 1 or budget_weight < 0 or temperature <= 0:
+    if any(not 0 < value <= 1 for _, value in ratios) or any(value < 0 for _, value in weights) or temperature <= 0:
         raise ValueError("Token pruning requires 0 < keep_ratio <= 1, budget_weight >= 0, temperature > 0")
     if not 0 < initial_keep_probability < 1:
         raise ValueError("Token pruning initial_keep_probability must be between 0 and 1 (exclusive)")
@@ -193,6 +209,13 @@ def _empty_capture(block, hidden, capture, key):
         capture[key] = (hidden.new_empty(shape), hidden.new_empty(shape))
 
 
+def _group_gate_sums(gates, text_tokens, style_tokens):
+    """Sum BEFORE gather in original [text, output, content, style] order."""
+    style_start = gates.shape[1] - style_tokens
+    return torch.stack([gates[:, text_tokens:style_start].sum(),
+                        gates[:, :text_tokens].sum() + gates[:, style_start:].sum()])
+
+
 def _forward(self, hidden_states, encoder_hidden_states=None, timestep=None,
              img_ids=None, txt_ids=None, guidance=None, joint_attention_kwargs=None,
              kv_cache=None, use_gradient_checkpointing=False, use_gradient_checkpointing_offload=False):
@@ -224,8 +247,18 @@ def _forward(self, hidden_states, encoder_hidden_states=None, timestep=None,
     ir = self.pos_embed(img_ids[0] if img_ids.ndim == 3 else img_ids)
     tr = self.pos_embed(txt_ids[0] if txt_ids.ndim == 3 else txt_ids)
     rope = tuple(torch.cat([t, i], 0) for t, i in zip(tr, ir))
-    gate_sums, counts = [], []
+    group_sums, group_argmax_sums = [], []
+    group_sizes = (hidden_states.shape[1] - ns, nt + ns)
     layer_counts = {}
+    group_layer_counts = {group: {} for group in TOKEN_GROUPS}
+
+    def record(key, gates, selected, selected_text, selected_style):
+        group_sums.append(_group_gate_sums(gates, nt, ns))
+        group_argmax_sums.append(_group_gate_sums(self.token_prune_routers[key].last_argmax_gates, nt, ns))
+        condition_selected = selected_text + selected_style
+        layer_counts[key] = (selected, gates.numel())
+        group_layer_counts["content_output"][key] = (selected - condition_selected, group_sizes[0])
+        group_layer_counts["text_style"][key] = (condition_selected, group_sizes[1])
 
     for i, block in enumerate(self.transformer_blocks):
         key = f"double_{i}"
@@ -235,14 +268,12 @@ def _forward(self, hidden_states, encoder_hidden_states=None, timestep=None,
         ti = gates[0, :nt].detach().nonzero().flatten()
         ii = gates[0, nt:].detach().nonzero().flatten()
         indices = torch.cat([ti, ii + nt])
-        gate_sums.append(gates.sum())
-        counts.append(gates.numel())
-        layer_counts[key] = (indices.numel(), gates.numel())
+        # Styles form the image suffix; reuse these counts for attention layout.
+        selected_style = (ii >= hidden_states.shape[1] - ns).sum().item() if ns and ii.numel() else 0
+        record(key, gates, indices.numel(), ti.numel(), selected_style)
         if not indices.numel():
             _empty_capture(block, hidden_states, capture, key)
             continue
-        # Styles form the image suffix. Count from indices without a second draw.
-        selected_style = (ii >= hidden_states.shape[1] - ns).sum().item() if ns else 0
         text, image = gradient_checkpoint_forward(
             _run_double, use_gradient_checkpointing, use_gradient_checkpointing_offload,
             block=block, hidden_states=hidden_states.index_select(1, ii),
@@ -260,14 +291,12 @@ def _forward(self, hidden_states, encoder_hidden_states=None, timestep=None,
         key = f"single_{i}"
         gates = self.token_prune_routers[key](hidden_states)
         indices = gates[0].detach().nonzero().flatten()
-        gate_sums.append(gates.sum())
-        counts.append(gates.numel())
-        layer_counts[key] = (indices.numel(), gates.numel())
+        selected_text = (indices < nt).sum().item() if nt and indices.numel() else 0
+        selected_style = (indices >= hidden_states.shape[1] - ns).sum().item() if ns and indices.numel() else 0
+        record(key, gates, indices.numel(), selected_text, selected_style)
         if not indices.numel():
             _empty_capture(block, hidden_states, capture, key)
             continue
-        selected_text = (indices < nt).sum().item() if nt else 0
-        selected_style = (indices >= hidden_states.shape[1] - ns).sum().item() if ns else 0
         output = gradient_checkpoint_forward(
             _run_single, use_gradient_checkpointing, use_gradient_checkpointing_offload,
             block=block, hidden_states=hidden_states.index_select(1, indices),
@@ -277,10 +306,14 @@ def _forward(self, hidden_states, encoder_hidden_states=None, timestep=None,
         )
         hidden_states = hidden_states.index_copy(1, indices, output)
 
-    controller.gate_sum = torch.stack(gate_sums).sum()
-    controller.token_count = sum(counts)
-    controller.argmax_gate_sum = torch.stack([r.last_argmax_gates.sum() for r in self.token_prune_routers.values()]).sum()
+    controller.group_gate_sums = torch.stack(group_sums).sum(0)
+    controller.group_token_counts = tuple(size * len(layer_counts) for size in group_sizes)
+    controller.group_argmax_gate_sums = torch.stack(group_argmax_sums).sum(0)
+    controller.gate_sum = controller.group_gate_sums.sum()
+    controller.token_count = sum(controller.group_token_counts)
+    controller.argmax_gate_sum = controller.group_argmax_gate_sums.sum()
     controller.last_layer_counts = layer_counts
+    controller.last_group_layer_counts = group_layer_counts
     controller.last_scope = "content_output" if kv_cache is not None else "text_style" if capture is not None else "all"
     if capture is not None:
         # Store statistics separately: StyleKVCache banks remain strictly K/V pairs.
@@ -289,26 +322,46 @@ def _forward(self, hidden_states, encoder_hidden_states=None, timestep=None,
         controller.last_layer_counts = {
             key: (kept + kv_cache[key][0].shape[1], count + controller.condition_token_count)
             for key, (kept, count) in layer_counts.items()}
+        # Current gates cover only content/output. Read selected condition counts
+        # from THIS timestep's bank, not from the most recently prefetched timestep.
+        controller.last_group_layer_counts["text_style"] = {
+            key: (kv_cache[key][0].shape[1], controller.condition_token_count) for key in layer_counts}
     output = self.proj_out(self.norm_out(hidden_states[:, nt:], temb))
     return output
 
 
 class TokenPrune:
-    def __init__(self, dit, keep_ratio, budget_weight, temperature, initial_keep_probability):
+    def __init__(self, dit, keep_ratio, budget_weight, temperature, initial_keep_probability, *,
+                 content_output_keep_ratio=None, text_style_keep_ratio=None,
+                 content_output_budget_weight=None, text_style_budget_weight=None):
         self.dit = dit
+        self.budget_mode = "grouped" if content_output_keep_ratio is not None else "global"
+        if self.budget_mode == "global" and keep_ratio is None:
+            keep_ratio = 1.0  # Preserve the Python API's original default.
         self.keep_ratio, self.budget_weight = keep_ratio, budget_weight
         self.temperature, self.initial_keep_probability = temperature, initial_keep_probability
+        self.group_targets = dict(zip(TOKEN_GROUPS, (content_output_keep_ratio, text_style_keep_ratio)))
+        self.group_budget_weights = dict(zip(TOKEN_GROUPS, (
+            budget_weight if content_output_budget_weight is None else content_output_budget_weight,
+            budget_weight if text_style_budget_weight is None else text_style_budget_weight)))
         self.gate_sum = None
         self.argmax_gate_sum = None
         self.token_count = 0
+        self.group_gate_sums = self.group_argmax_gate_sums = None
+        self.group_token_counts = (0, 0)
+        self.group_ratios, self.group_argmax_ratios, self.group_losses = {}, {}, {}
+        self.weighted_budget_loss = None
         self.last_layer_counts = {}
+        self.last_group_layer_counts = {group: {} for group in TOKEN_GROUPS}
         self.condition_token_count = 0
         self.last_scope = None
 
     def budget_loss(self):
-        """Global token-weighted hard-ST keep ratio, including dropped tokens.
+        """Return (unweighted penalty, overall ratio); expose weighted_budget_loss.
 
-        DDP reduces sums/counts across ranks before applying the square. Gradient
+        Each group has its own original-token denominator. Grouped mode replaces
+        the global penalty with two separate penalties, with no compensation
+        between groups. DDP reduces sums/counts BEFORE division/squaring. Gradient
         accumulation averages microbatch losses as usual; it does not accumulate
         a differentiable graph across optimizer steps.
         """
@@ -316,32 +369,66 @@ class TokenPrune:
             raise RuntimeError("Run an isolated forward before requesting token budget loss")
         if self.last_scope != "all":
             raise RuntimeError("Token budget loss requires isolated training with all four token types")
-        total = self.gate_sum
-        count = total.new_tensor(self.token_count)
-        deterministic = self.argmax_gate_sum.clone()
+        if any(count <= 0 for count in self.group_token_counts):
+            raise ValueError("Training budgets require nonempty content/output and text/style groups")
+        totals = self.group_gate_sums
+        counts = totals.new_tensor(self.group_token_counts)
+        deterministic = self.group_argmax_gate_sums.clone()
         if torch.distributed.is_available() and torch.distributed.is_initialized():
             from torch.distributed.nn.functional import all_reduce
-            total = all_reduce(total)
-            torch.distributed.all_reduce(count)
+            totals = all_reduce(totals)
+            torch.distributed.all_reduce(counts)
             torch.distributed.all_reduce(deterministic)
-        ratio = total / count
-        self.argmax_keep_ratio = deterministic / count
-        return (ratio - self.keep_ratio).square(), ratio
+        self.group_ratios = dict(zip(TOKEN_GROUPS, (totals / counts).unbind()))
+        self.group_argmax_ratios = dict(zip(TOKEN_GROUPS, (deterministic / counts).unbind()))
+        ratio = totals.sum() / counts.sum()
+        self.argmax_keep_ratio = deterministic.sum() / counts.sum()
+        if self.budget_mode == "grouped":
+            self.group_losses = {group: (self.group_ratios[group] - self.group_targets[group]).square()
+                                 for group in TOKEN_GROUPS}
+            penalty = sum(self.group_losses.values())
+            self.weighted_budget_loss = sum(self.group_budget_weights[group] * self.group_losses[group]
+                                            for group in TOKEN_GROUPS)
+        else:
+            penalty = (ratio - self.keep_ratio).square()
+            self.weighted_budget_loss = self.budget_weight * penalty
+        return penalty, ratio
+
+    def group_metrics(self):
+        """Detached training scalars; call after budget_loss()."""
+        metrics = {}
+        for group in TOKEN_GROUPS:
+            prefix = f"token_prune/{group}/"
+            ratio = self.group_ratios[group].detach()
+            metrics.update({prefix + "keep_ratio": ratio, prefix + "prune_ratio": 1 - ratio,
+                            prefix + "argmax_keep_ratio": self.group_argmax_ratios[group].detach()})
+            if self.budget_mode == "grouped":
+                metrics.update({prefix + "target_keep_ratio": self.group_targets[group],
+                                prefix + "budget_loss": self.group_losses[group].detach(),
+                                prefix + "weighted_budget_loss":
+                                    self.group_budget_weights[group] * self.group_losses[group].detach()})
+        return metrics
 
     def config(self):
         return {"mode": "token_prune", "scope": "text_style_content_output", "keep_ratio": self.keep_ratio,
+                "budget_mode": self.budget_mode, "group_targets": self.group_targets,
+                "group_budget_weights": self.group_budget_weights if self.budget_mode == "grouped" else None,
                 "budget_weight": self.budget_weight, "temperature": self.temperature,
                 "initial_keep_probability": self.initial_keep_probability,
                 "router_parameters": sum(p.numel() for p in self.dit.token_prune_routers.parameters()),
                 "checkpoint_prefix": ROUTER_PREFIX, "inference_routing": "argmax",
-                "budget_definition": "mean hard-ST gate over all original tokens and layers; not FLOPs"}
+                "budget_definition": "token-weighted hard-ST gates over original tokens/layers/ranks; group-specific denominators; not FLOPs"}
 
     def stats(self):
-        layers = dict(self.last_layer_counts)
-        count = sum(n for _, n in layers.values())
-        return {"keep_ratio": sum(k for k, _ in layers.values()) / count if count else None,
-                "scope": "last_dit_forward_all_tokens_including_cached_condition", "layers": {
-                    key: {"kept": k, "total": n} for key, (k, n) in layers.items()}}
+        def summarize(layers):
+            kept, count = sum(k for k, _ in layers.values()), sum(n for _, n in layers.values())
+            ratio = kept / count if count else None
+            return {"kept": kept, "total": count, "keep_ratio": ratio,
+                    "prune_ratio": 1 - ratio if ratio is not None else None,
+                    "layers": {key: {"kept": k, "total": n} for key, (k, n) in layers.items()}}
+        return {**summarize(self.last_layer_counts),
+                "scope": "last_dit_forward_all_tokens_including_cached_condition",
+                "groups": {group: summarize(self.last_group_layer_counts[group]) for group in TOKEN_GROUPS}}
 
     def load_routers(self, checkpoint, required=True):
         state = read_token_prune_state(checkpoint, required=required)
@@ -355,15 +442,19 @@ class TokenPrune:
         return bool(state)
 
 
-def attach_token_prune(model, keep_ratio=1.0, budget_weight=1.0, temperature=1.0,
-                       initial_keep_probability=0.95, checkpoint=None, trainable=False):
+def attach_token_prune(model, keep_ratio=None, budget_weight=1.0, temperature=1.0,
+                       initial_keep_probability=0.95, checkpoint=None, trainable=False, *,
+                       content_output_keep_ratio=None, text_style_keep_ratio=None,
+                       content_output_budget_weight=None, text_style_budget_weight=None):
     """Attach after the existing LoRA and attach_style_kv_cache; patch instances only.
 
     Training initializes from an ordinary LoRA or resumes routers from the same
     combined file. Inference requires a combined checkpoint. Keep ratio controls
     training loss, not a top-k quota; inference uses learned deterministic gates.
     """
-    validate_token_prune_options(keep_ratio, budget_weight, temperature, initial_keep_probability)
+    group_options = dict(content_output_keep_ratio=content_output_keep_ratio, text_style_keep_ratio=text_style_keep_ratio,
+                         content_output_budget_weight=content_output_budget_weight, text_style_budget_weight=text_style_budget_weight)
+    validate_token_prune_options(keep_ratio, budget_weight, temperature, initial_keep_probability, **group_options)
     dit = model.dit if hasattr(model, "dit") else model
     if hasattr(dit, "token_prune") or hasattr(dit, "layer_prune"):
         raise ValueError("Attach token pruning only once; combining layer and token pruning is not supported")
@@ -382,7 +473,7 @@ def attach_token_prune(model, keep_ratio=1.0, budget_weight=1.0, temperature=1.0
             routers[f"{kind}_{i}"] = TokenRouter(block.attn.inner_dim, initial_keep_probability, temperature)
     if not routers:
         raise ValueError("Token pruning requires at least one DiT block")
-    controller = TokenPrune(dit, keep_ratio, budget_weight, temperature, initial_keep_probability)
+    controller = TokenPrune(dit, keep_ratio, budget_weight, temperature, initial_keep_probability, **group_options)
     # Validate the checkpoint before modifying any forwards or requires_grad flags.
     state = read_token_prune_state(checkpoint, required=not trainable)
     if state:

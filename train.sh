@@ -13,7 +13,12 @@
 #   --output_path ./models/style_transfer/token_keep08
 # Saved step-*.safetensors contain LoRA + routers. Pass that file to infer.py
 # with --token-prune --style-kv-mode cached; do not use layer-prune flags together.
-# Progress shows loss / keep_ratio. TensorBoard uses the same scalar names:
+# Grouped budgets: replace --token-prune-keep-ratio with BOTH flags below:
+#   --token-prune-content-output-keep-ratio 0.8 --token-prune-text-style-keep-ratio 0.95
+# Optional independent weights (default: inherit --token-prune-budget-weight):
+#   --token-prune-content-output-budget-weight 1.0 --token-prune-text-style-budget-weight 1.0
+# Progress shows loss / co_prune / ts_prune (prune = 1 - keep).
+# TensorBoard: content_output/{keep_ratio,prune_ratio}, text_style/{keep_ratio,prune_ratio}.
 # tensorboard --logdir <output_path>/tensorboard_log
 # DIFFSYNTH_ATTENTION_IMPLEMENTATION=flash_attention_2 \
 DIFFSYNTH_SKIP_DOWNLOAD=true \

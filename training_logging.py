@@ -34,7 +34,8 @@ class TrainingModelLogger(ModelLogger):
         if self.enable_tensorboard_log:
             log_dir = (Path(self.output_path) / "tensorboard_log").resolve()
             print(f"Training TensorBoard directory: {log_dir}\n"
-                  "Scalars: loss; keep_ratio when token pruning is enabled. Steps count microbatches.", flush=True)
+                  "Scalars: loss, keep_ratio, content_output/{keep_ratio,prune_ratio}, "
+                  "text_style/{keep_ratio,prune_ratio} when token pruning is enabled. Steps count microbatches.", flush=True)
 
     def _scalars(self, accelerator, model, loss):
         metrics = dict(getattr(accelerator.unwrap_model(model), "token_prune_metrics", {}))
@@ -42,6 +43,11 @@ class TrainingModelLogger(ModelLogger):
             metrics["loss"] = loss
         if "token_prune/keep_ratio" in metrics:
             metrics["keep_ratio"] = metrics["token_prune/keep_ratio"]
+        for group in ("content_output", "text_style"):
+            for name in ("keep_ratio", "prune_ratio"):
+                source = f"token_prune/{group}/{name}"
+                if source in metrics:
+                    metrics[f"{group}/{name}"] = metrics[source]
         if not metrics:
             return {}
         names = sorted(metrics)
@@ -68,8 +74,11 @@ class TrainingModelLogger(ModelLogger):
                 for logger in self.loggers:
                     logger.log(key, value, self.num_steps)
         if progress_bar is not None:
-            progress_bar.set_postfix({key: f"{metrics[key]:.4f}" for key in ("loss", "keep_ratio")
-                                      if key in metrics}, refresh=False)
+            fields = (("loss", "loss"), ("co_prune", "content_output/prune_ratio"),
+                      ("ts_prune", "text_style/prune_ratio")) if "content_output/prune_ratio" in metrics \
+                else (("loss", "loss"), ("keep_ratio", "keep_ratio"))
+            progress_bar.set_postfix({label: f"{metrics[key]:.4f}" for label, key in fields
+                                     if key in metrics}, refresh=False)
         # Make step 1 visible immediately, then flush on the first completed
         # microstep after five seconds. Do not wait for a checkpoint or shutdown.
         now = time.monotonic()

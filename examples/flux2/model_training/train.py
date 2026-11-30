@@ -39,14 +39,24 @@ class Flux2ImageTrainingModule(DiffusionTrainingModule):
         layer_prune_scores=None, target_params_b=None,
         token_prune_keep_ratio=None, token_prune_budget_weight=1.0,
         token_prune_temperature=1.0, token_prune_initial_keep_probability=0.95,
+        token_prune_content_output_keep_ratio=None, token_prune_text_style_keep_ratio=None,
+        token_prune_content_output_budget_weight=None, token_prune_text_style_budget_weight=None,
     ):
         super().__init__()
         pruning = layer_prune_scores is not None or target_params_b is not None
-        token_pruning = token_prune_keep_ratio is not None
+        token_pruning = any(r is not None for r in (token_prune_keep_ratio, token_prune_content_output_keep_ratio,
+                                                    token_prune_text_style_keep_ratio))
+        group_options = dict(content_output_keep_ratio=token_prune_content_output_keep_ratio,
+                             text_style_keep_ratio=token_prune_text_style_keep_ratio,
+                             content_output_budget_weight=token_prune_content_output_budget_weight,
+                             text_style_budget_weight=token_prune_text_style_budget_weight)
+        if not token_pruning and any(w is not None for w in (token_prune_content_output_budget_weight,
+                                                            token_prune_text_style_budget_weight)):
+            raise ValueError("Group budget weights require both group keep ratios")
         if token_pruning:
             from patch_token_prune import validate_token_prune_options
             validate_token_prune_options(token_prune_keep_ratio, token_prune_budget_weight,
-                                         token_prune_temperature, token_prune_initial_keep_probability)
+                                         token_prune_temperature, token_prune_initial_keep_probability, **group_options)
             if pruning:
                 raise ValueError("Run token pruning separately from static layer pruning")
             if style_kv_mode == "off" or task != "sft":
@@ -127,7 +137,7 @@ class Flux2ImageTrainingModule(DiffusionTrainingModule):
             self.token_prune = attach_token_prune(
                 self.pipe, keep_ratio=token_prune_keep_ratio, budget_weight=token_prune_budget_weight,
                 temperature=token_prune_temperature, initial_keep_probability=token_prune_initial_keep_probability,
-                checkpoint=lora_checkpoint, trainable=True)
+                checkpoint=lora_checkpoint, trainable=True, **group_options)
 
         # Other configs
         self.use_gradient_checkpointing = use_gradient_checkpointing
@@ -193,14 +203,16 @@ class Flux2ImageTrainingModule(DiffusionTrainingModule):
         loss = self.task_to_loss[self.task](self.pipe, *inputs)
         if self.token_prune is not None:
             budget_loss, keep_ratio = self.token_prune.budget_loss()
-            weighted_budget = self.token_prune.budget_weight * budget_loss
+            weighted_budget = self.token_prune.weighted_budget_loss
             self.token_prune_metrics = {
                 "task_loss": loss.detach(), "token_prune/budget_loss": budget_loss.detach(),
                 "token_prune/weighted_budget_loss": weighted_budget.detach(),
                 "token_prune/keep_ratio": keep_ratio.detach(),
                 "token_prune/argmax_keep_ratio": self.token_prune.argmax_keep_ratio.detach(),
-                "token_prune/target_keep_ratio": self.token_prune.keep_ratio,
+                **self.token_prune.group_metrics(),
             }
+            if self.token_prune.keep_ratio is not None:
+                self.token_prune_metrics["token_prune/target_keep_ratio"] = self.token_prune.keep_ratio
             loss = loss + weighted_budget
         return loss
 
@@ -220,6 +232,14 @@ def flux2_parser():
                         help="Active DiT base parameter budget in billions; all weights stay loaded. Requires --layer-prune-scores.")
     parser.add_argument("--token-prune-keep-ratio", type=float, default=None,
                         help="Enable token routing; target mean keep ratio over all tokens/layers, in (0,1].")
+    parser.add_argument("--token-prune-content-output-keep-ratio", type=float, default=None,
+                        help="Separate content/output target; requires the text/style target. Replaces the global target.")
+    parser.add_argument("--token-prune-text-style-keep-ratio", type=float, default=None,
+                        help="Separate text/style target; requires the content/output target. Replaces the global target.")
+    parser.add_argument("--token-prune-content-output-budget-weight", type=float, default=None,
+                        help="Content/output penalty weight; defaults to --token-prune-budget-weight in grouped mode.")
+    parser.add_argument("--token-prune-text-style-budget-weight", type=float, default=None,
+                        help="Text/style penalty weight; defaults to --token-prune-budget-weight in grouped mode.")
     parser.add_argument("--token-prune-budget-weight", type=float, default=1.0,
                         help="Weight of (mean hard-ST gate - target keep ratio)^2.")
     parser.add_argument("--token-prune-temperature", type=float, default=1.0,
@@ -257,7 +277,9 @@ def build_dataset(args):
 if __name__ == "__main__":
     parser = flux2_parser()
     args = parser.parse_args()
-    if args.token_prune_keep_ratio is not None:
+    token_pruning = any(r is not None for r in (args.token_prune_keep_ratio, args.token_prune_content_output_keep_ratio,
+                                               args.token_prune_text_style_keep_ratio))
+    if token_pruning:
         if args.remove_prefix_in_ckpt not in (None, "pipe.dit."):
             raise ValueError("Token-pruned checkpoints use --remove_prefix_in_ckpt pipe.dit. for direct LoRA+router loading")
         args.remove_prefix_in_ckpt = "pipe.dit."
@@ -267,7 +289,7 @@ if __name__ == "__main__":
         gradient_accumulation_steps=args.gradient_accumulation_steps,
         # Entire streams/blocks can be empty after routing on an individual rank.
         kwargs_handlers=[accelerate.DistributedDataParallelKwargs(
-            find_unused_parameters=args.find_unused_parameters or args.token_prune_keep_ratio is not None)],
+            find_unused_parameters=args.find_unused_parameters or token_pruning)],
     )
     model = Flux2ImageTrainingModule(
         model_paths=args.model_paths,
@@ -282,6 +304,10 @@ if __name__ == "__main__":
         token_prune_budget_weight=args.token_prune_budget_weight,
         token_prune_temperature=args.token_prune_temperature,
         token_prune_initial_keep_probability=args.token_prune_initial_keep_probability,
+        token_prune_content_output_keep_ratio=args.token_prune_content_output_keep_ratio,
+        token_prune_text_style_keep_ratio=args.token_prune_text_style_keep_ratio,
+        token_prune_content_output_budget_weight=args.token_prune_content_output_budget_weight,
+        token_prune_text_style_budget_weight=args.token_prune_text_style_budget_weight,
         trainable_models=args.trainable_models,
         lora_base_model=args.lora_base_model,
         lora_target_modules=args.lora_target_modules,
@@ -308,7 +334,10 @@ if __name__ == "__main__":
             path = Path(args.output_path) / "token_prune.json"
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(json.dumps(model.token_prune.config(), indent=2) + "\n", encoding="utf-8")
-            print(f"Token pruning: target keep ratio {args.token_prune_keep_ratio:g}; "
+            targets = (f"content/output={model.token_prune.group_targets['content_output']:g}, "
+                       f"text/style={model.token_prune.group_targets['text_style']:g}") \
+                if model.token_prune.budget_mode == "grouped" else f"global={model.token_prune.keep_ratio:g}"
+            print(f"Token pruning: target keep ratios {targets}; "
                   f"{model.token_prune.config()['router_parameters']:,} router parameters. "
                   "Checkpoints contain the same LoRA plus routers.", flush=True)
     model_logger = TokenPruneModelLogger(
