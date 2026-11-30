@@ -6,6 +6,13 @@
 #   --layer-prune-scores /path/to/layer_score_amber.safetensors --target-params-b 2.0 \
 #   --output_path ./models/style_transfer/amber_2b
 # For TinyFusion, change the score file and use a separate output_path.
+# Dynamic token pruning, based on text_style_kvcache, with the SAME LoRA:
+# bash train.sh --lora_checkpoint /path/to/style_lora.safetensors \
+#   --token-prune-keep-ratio 0.8 --token-prune-budget-weight 1.0 \
+#   --token-prune-temperature 1.0 --gradient_accumulation_steps 4 \
+#   --output_path ./models/style_transfer/token_keep08
+# Saved step-*.safetensors contain LoRA + routers. Pass that file to infer.py
+# with --token-prune --style-kv-mode cached; do not use layer-prune flags together.
 # DIFFSYNTH_ATTENTION_IMPLEMENTATION=flash_attention_2 \
 DIFFSYNTH_SKIP_DOWNLOAD=true \
 CUDA_VISIBLE_DEVICES=0,1 \

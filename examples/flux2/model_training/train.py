@@ -36,9 +36,25 @@ class Flux2ImageTrainingModule(DiffusionTrainingModule):
         reference_sizes=None,
         style_kv_mode=None,
         layer_prune_scores=None, target_params_b=None,
+        token_prune_keep_ratio=None, token_prune_budget_weight=1.0,
+        token_prune_temperature=1.0, token_prune_initial_keep_probability=0.95,
     ):
         super().__init__()
         pruning = layer_prune_scores is not None or target_params_b is not None
+        token_pruning = token_prune_keep_ratio is not None
+        if token_pruning:
+            from patch_token_prune import validate_token_prune_options
+            validate_token_prune_options(token_prune_keep_ratio, token_prune_budget_weight,
+                                         token_prune_temperature, token_prune_initial_keep_probability)
+            if pruning:
+                raise ValueError("Run token pruning separately from static layer pruning")
+            if style_kv_mode == "off" or task != "sft":
+                raise ValueError("Token pruning requires text_style_kvcache isolated mode with raw-image sft")
+            if lora_base_model != "dit" or trainable_models:
+                raise ValueError("Token pruning trains routers and one DiT LoRA with a frozen backbone")
+            if preset_lora_path is not None or resume_from_checkpoint is not None or enable_lora_hot_loading:
+                raise ValueError("Token pruning uses one trainable LoRA initialized by --lora_checkpoint; "
+                                 "do not combine preset LoRA, resume_from_checkpoint or LoRA hot loading")
         if pruning:
             if layer_prune_scores is None or target_params_b is None:
                 raise ValueError("Layer pruning requires both --layer-prune-scores and --target-params-b")
@@ -52,7 +68,7 @@ class Flux2ImageTrainingModule(DiffusionTrainingModule):
                 raise ValueError("Layer-pruned training uses one trainable LoRA initialized by --lora_checkpoint; "
                                  "do not combine it with preset_lora_path, resume_from_checkpoint or LoRA hot loading")
         if style_kv_mode is None:
-            style_kv_mode = "isolated" if pruning else "off"
+            style_kv_mode = "isolated" if pruning or token_pruning else "off"
         if style_kv_mode not in ("off", "isolated") or (style_kv_mode != "off" and task != "sft"):
             raise ValueError("Style KV training supports --style-kv-mode isolated with raw-image sft only")
         if style_kv_mode != "off" and "edit_image" not in (extra_inputs or "").split(","):
@@ -103,6 +119,14 @@ class Flux2ImageTrainingModule(DiffusionTrainingModule):
         if style_kv_mode != "off":
             from patch_style_kv_cache import attach_style_kv_cache
             attach_style_kv_cache(self.pipe, style_kv_mode)
+        self.token_prune = None
+        self.token_prune_metrics = {}
+        if token_pruning:
+            from patch_token_prune import attach_token_prune
+            self.token_prune = attach_token_prune(
+                self.pipe, keep_ratio=token_prune_keep_ratio, budget_weight=token_prune_budget_weight,
+                temperature=token_prune_temperature, initial_keep_probability=token_prune_initial_keep_probability,
+                checkpoint=lora_checkpoint, trainable=True)
 
         # Other configs
         self.use_gradient_checkpointing = use_gradient_checkpointing
@@ -166,7 +190,29 @@ class Flux2ImageTrainingModule(DiffusionTrainingModule):
         for unit in self.pipe.units:
             inputs = self.pipe.unit_runner(unit, self.pipe, *inputs)
         loss = self.task_to_loss[self.task](self.pipe, *inputs)
+        if self.token_prune is not None:
+            budget_loss, keep_ratio = self.token_prune.budget_loss()
+            weighted_budget = self.token_prune.budget_weight * budget_loss
+            self.token_prune_metrics = {
+                "task_loss": loss.detach(), "token_prune/budget_loss": budget_loss.detach(),
+                "token_prune/weighted_budget_loss": weighted_budget.detach(),
+                "token_prune/keep_ratio": keep_ratio.detach(),
+                "token_prune/argmax_keep_ratio": self.token_prune.argmax_keep_ratio.detach(),
+                "token_prune/target_keep_ratio": self.token_prune.keep_ratio,
+            }
+            loss = loss + weighted_budget
         return loss
+
+
+class TokenPruneModelLogger(ModelLogger):
+    """Keep upstream checkpointing; export_trainable_state_dict includes routers."""
+    def on_step_end(self, accelerator, model, save_steps=None, **kwargs):
+        super().on_step_end(accelerator, model, save_steps=save_steps, **kwargs)
+        if accelerator.is_main_process:
+            metrics = accelerator.unwrap_model(model).token_prune_metrics
+            for key, value in metrics.items():
+                for logger in self.loggers:
+                    logger.log(key, value, self.num_steps)
 
 
 def flux2_parser():
@@ -182,6 +228,14 @@ def flux2_parser():
                         help="Amber/TinyFusion importance .safetensors; skip low-scored blocks without changing layer IDs.")
     parser.add_argument("--target-params-b", "--target_params_b", type=float, default=None,
                         help="Active DiT base parameter budget in billions; all weights stay loaded. Requires --layer-prune-scores.")
+    parser.add_argument("--token-prune-keep-ratio", type=float, default=None,
+                        help="Enable token routing; target mean keep ratio over all tokens/layers, in (0,1].")
+    parser.add_argument("--token-prune-budget-weight", type=float, default=1.0,
+                        help="Weight of (mean hard-ST gate - target keep ratio)^2.")
+    parser.add_argument("--token-prune-temperature", type=float, default=1.0,
+                        help="Positive Gumbel-Softmax temperature; inference uses deterministic argmax.")
+    parser.add_argument("--token-prune-initial-keep-probability", type=float, default=0.95,
+                        help="Initial keep probability for new routers; ignored when loading saved routers.")
     parser.add_argument("--initialize_model_on_cpu", default=False, action="store_true", help="Whether to initialize models on CPU.")
     return parser
 
@@ -213,11 +267,17 @@ def build_dataset(args):
 if __name__ == "__main__":
     parser = flux2_parser()
     args = parser.parse_args()
+    if args.token_prune_keep_ratio is not None:
+        if args.remove_prefix_in_ckpt not in (None, "pipe.dit."):
+            raise ValueError("Token-pruned checkpoints use --remove_prefix_in_ckpt pipe.dit. for direct LoRA+router loading")
+        args.remove_prefix_in_ckpt = "pipe.dit."
     dataset = build_dataset(args)
 
     accelerator = accelerate.Accelerator(
         gradient_accumulation_steps=args.gradient_accumulation_steps,
-        kwargs_handlers=[accelerate.DistributedDataParallelKwargs(find_unused_parameters=args.find_unused_parameters)],
+        # Entire streams/blocks can be empty after routing on an individual rank.
+        kwargs_handlers=[accelerate.DistributedDataParallelKwargs(
+            find_unused_parameters=args.find_unused_parameters or args.token_prune_keep_ratio is not None)],
     )
     model = Flux2ImageTrainingModule(
         model_paths=args.model_paths,
@@ -228,6 +288,10 @@ if __name__ == "__main__":
         style_kv_mode=args.style_kv_mode,
         layer_prune_scores=args.layer_prune_scores,
         target_params_b=args.target_params_b,
+        token_prune_keep_ratio=args.token_prune_keep_ratio,
+        token_prune_budget_weight=args.token_prune_budget_weight,
+        token_prune_temperature=args.token_prune_temperature,
+        token_prune_initial_keep_probability=args.token_prune_initial_keep_probability,
         trainable_models=args.trainable_models,
         lora_base_model=args.lora_base_model,
         lora_target_modules=args.lora_target_modules,
@@ -250,7 +314,14 @@ if __name__ == "__main__":
     )
     if accelerator.is_main_process:
         model.save_layer_prune_report(args.output_path)
-    model_logger = ModelLogger(
+        if model.token_prune is not None:
+            path = Path(args.output_path) / "token_prune.json"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(model.token_prune.config(), indent=2) + "\n", encoding="utf-8")
+            print(f"Token pruning: target keep ratio {args.token_prune_keep_ratio:g}; "
+                  f"{model.token_prune.config()['router_parameters']:,} router parameters. "
+                  "Checkpoints contain the same LoRA plus routers.", flush=True)
+    model_logger = TokenPruneModelLogger(
         args.output_path,
         remove_prefix_in_ckpt=args.remove_prefix_in_ckpt,
         enable_tensorboard_log=args.enable_tensorboard_log,

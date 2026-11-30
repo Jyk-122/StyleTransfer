@@ -41,11 +41,13 @@ def parser():
     p.add_argument("--profile-components", action="store_true",
                    help="Time VAE, DiT (KV construction/cached compute/regular), decode and total; estimate style VAE cache savings")
     p.add_argument("--style-kv-mode", choices=("off", "isolated", "cached"), default=None,
-                   help="Joint text/style attention (CFG 1); default: cached with layer pruning, off otherwise")
+                   help="Joint text/style attention (CFG 1); default: cached with layer/token pruning, off otherwise")
     p.add_argument("--layer-prune-scores", type=Path,
                    help="Skip low-scored blocks using Amber/TinyFusion importance .safetensors; preserve layer IDs")
     p.add_argument("--target-params-b", type=float,
                    help="Active DiT base parameters in billions; all weights stay loaded. Requires --layer-prune-scores")
+    p.add_argument("--token-prune", action="store_true",
+                   help="Gather tokens using learned deterministic routers from the SAME --lora-path checkpoint")
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--steps", type=int, default=4)
     p.add_argument("--cfg", type=float, default=1.0)
@@ -60,13 +62,14 @@ def parser():
 
 def build_cases(args):
     reference_sizes = reference_size_settings(args)
-    style_kv_mode = args.style_kv_mode or ("cached" if args.layer_prune_scores else "off")
+    style_kv_mode = args.style_kv_mode or ("cached" if args.layer_prune_scores or args.token_prune else "off")
     settings = {key: getattr(args, key) for key in ("alpha", "seed", "steps", "cfg", "height", "width", "dtype", "device")}
     settings.update(model_path=str(args.model_path), lora_path=str(args.lora_path) if args.lora_path else None,
                     alpha=args.alpha if args.lora_path else 0.0, output_format="raw_png",
                     profile_components=args.profile_components,
                     style_kv_mode=style_kv_mode,
                     style_kv_scope="text_style" if style_kv_mode != "off" else None,
+                    token_prune=args.token_prune,
                     layer_prune={"importance_path": str(args.layer_prune_scores),
                                  "importance_sha256": sha256_file(args.layer_prune_scores),
                                  "target_params_b": args.target_params_b} if args.layer_prune_scores else None,
@@ -109,7 +112,13 @@ def main(argv=None):
     args = parser().parse_args(argv)
     if (args.layer_prune_scores is None) != (args.target_params_b is None):
         raise ValueError("Use --layer-prune-scores and --target-params-b together")
-    args.style_kv_mode = args.style_kv_mode or ("cached" if args.layer_prune_scores else "off")
+    args.style_kv_mode = args.style_kv_mode or ("cached" if args.layer_prune_scores or args.token_prune else "off")
+    if args.token_prune:
+        if args.layer_prune_scores is not None or args.no_lora or args.style_kv_mode == "off":
+            raise ValueError("Token pruning requires the LoRA+router checkpoint and text_style_kvcache; "
+                             "do not combine --no-lora, --style-kv-mode off or layer pruning")
+        from patch_token_prune import attach_token_prune, read_token_prune_state
+        read_token_prune_state(args.lora_path.expanduser())
     if args.layer_prune_scores is not None:
         from patch_layer_prune import read_layer_importance, attach_layer_prune
         if not math.isfinite(args.target_params_b) or args.target_params_b <= 0:
@@ -152,7 +161,7 @@ def main(argv=None):
                      "lora_sha256": sha256_file(args.lora_path) if args.lora_path else None,
                      "model_identity": local_model_identity(args.model_path), "runtime": runtime_versions(),
                      "implementation": {name: sha256_file(root / name) for name in (
-                         "infer.py", "eval/generate.py", "eval/common.py", "diffsynth/pipelines/flux2_image.py", "diffsynth/models/flux2_dit.py", "fixed_prompt.py", "image_sizes.py", "inference_profile.py", "patch_style_kv_cache.py", "patch_layer_prune.py")}}
+                         "infer.py", "eval/generate.py", "eval/common.py", "diffsynth/pipelines/flux2_image.py", "diffsynth/models/flux2_dit.py", "fixed_prompt.py", "image_sizes.py", "inference_profile.py", "patch_style_kv_cache.py", "patch_layer_prune.py", "patch_token_prune.py")}}
     identity = fingerprint(specification)
     config_path = args.output_dir / "infer_config.json"
     if config_path.exists():
@@ -195,6 +204,10 @@ def main(argv=None):
     if args.style_kv_mode != "off":
         from patch_style_kv_cache import attach_style_kv_cache
         style_controller = attach_style_kv_cache(pipe, args.style_kv_mode)
+    token_controller = None
+    if args.token_prune:
+        token_controller = attach_token_prune(pipe, checkpoint=args.lora_path, trainable=False)
+        print("Token pruning: learned argmax routers; text/style selection is cached with K/V.", flush=True)
     if args.device.startswith("cuda"):
         torch.cuda.synchronize(args.device)
     load_seconds = time.perf_counter() - load_start
@@ -242,6 +255,8 @@ def main(argv=None):
                     kv_stats[key] -= kv_before[key]
                 state[row["id"]]["style_kv_cache"] = kv_stats
                 style_kv_samples.append({"id": row["id"], "pipeline_seconds": elapsed, **kv_stats})
+            if token_controller is not None:
+                state[row["id"]]["token_prune"] = token_controller.stats()
         except Exception as exc:
             state[row["id"]] = {"status": "error", "error": f"{type(exc).__name__}: {exc}"}
             print(f"{row['id']}: {exc}", file=sys.stderr)
@@ -268,6 +283,9 @@ def main(argv=None):
         "median_pipeline_seconds": statistics.median(times) if times else None,
         "component_profile": component_report,
         "layer_prune": prune_report.stats() if prune_report is not None else None,
+        "token_prune": {"enabled": args.token_prune,
+                        "samples": [{"id": row["id"], **state[row["id"]]["token_prune"]}
+                                    for row in pending if "token_prune" in state.get(row["id"], {})]},
         "style_kv_cache": {"mode": args.style_kv_mode, "scope": "text_style", "samples": style_kv_samples,
                            "cold_pairs": cold_kv_pairs, "warm_pairs": len(warm_kv_times),
                            "mean_warm_pipeline_seconds": statistics.mean(warm_kv_times) if warm_kv_times else None},

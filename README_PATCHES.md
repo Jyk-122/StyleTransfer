@@ -6,6 +6,7 @@
 | --- | --- | --- | --- |
 | `patch_style_kv_cache.py` | `attach_style_kv_cache(pipe, mode)` | 文本 + 风格隔离注意力 / KV 缓存 | `--style-kv-mode` |
 | `patch_layer_prune.py` | `attach_layer_prune(model, importance_path, target_params_b)` | 按重要性选择参与计算的层，跳过其余层 | `--layer-prune-scores` + `--target-params-b` |
+| `patch_token_prune.py` | `attach_token_prune(model, ...)` | 每层路由全部 token，gather 后计算完整 block，再 scatter 回原位置 | 训练 `--token-prune-keep-ratio`，推理 `--token-prune` |
 
 原 `style_kv_cache.py` 已改名；运行时属性仍叫 `pipe.style_kv_cache`，原有 `--style-kv-mode` 参数保持可用。
 
@@ -97,3 +98,79 @@ print(report.original_parameters) # 完整主干参数量；权重仍全部加�
 推理 `timing.json` 也包含报告；`infer_config.json` 和 `manifest.jsonl` 记录评分哈希及预算。训练 `training_args.json` 继续保存原始训练参数。不同评分/预算使用不同输出目录。
 
 本地小尺寸真实 FLUX block 测试检查：跳过层调用次数为零（包括 KV 预填充、去噪和 checkpoint）、与物理删层的前向结果一致、KV 原层号不变、保留层反向传播，以及标准 LoRA 保存/回载。端到端 GPU 延迟收益需在实际模型上测量，不能直接按参数量比例推算。
+
+## 动态 token 剪枝
+
+训练沿用 `text_style_kvcache` 的 `isolated` 模式，冻结基模，只训练**一组现有 LoRA 和新增 router**。先初始化/加载 LoRA，再 attach KV 补丁和 token 补丁，最后创建 optimizer。当前 token 剪枝与静态剪层分别实验，不同时启用。
+
+每个双流/单流 block 有一个 `LayerNorm（无参数）+ Linear(hidden_dim, 2)` router，各 token 独立打分，不混合序列特征。Klein 4B 的 25 个 block 共新增 **153,650 个 router 参数**。训练使用 hard Gumbel-Softmax；选择索引来自离散 gate，选中 gate 保留 straight-through 梯度：
+
+```python
+idx = g.detach().nonzero()  # 示意：实现按各流、原序列位置取索引
+u = block(h[idx], selected_kv) * g[idx, None]
+h_next = h.index_copy(token_dim, idx, u)
+```
+
+Attention 投影和 MLP 都处理 gather 后的序列。未选中 token 保留输入 hidden state，下一层重新路由；RoPE 使用原位置。双流层保留各自的 text/image 投影。允许某个流乃至某层全跳过，不强行补一个 token。采样在 gradient checkpoint 之外进行，反向重算不会再次抽样。
+
+text/style 在每层预填充之前过 router，**K 和 V 使用完全相同的保留索引**；条件分支仍不能读取 content/output。预计算后，其路由结果随 K/V 一起复用。content/output 每层动态路由，只读取本层被保留的条件 K/V 和动态 token K/V。条件 V 也乘以同一个选中 gate（前向为 1），给条件 router 提供生成 loss 的梯度路径，包括最后一层。
+
+gather 的整数索引不可导。任务 loss 通过选中输出的 `g`（以及条件 V 的 `g`）更新 router；未选中 token 的本层决策没有完整的任务梯度，由 Gumbel 探索及保留率约束提供训练信号。这是 straight-through 近似，不等于全量计算的精确梯度。
+
+约束统计所有层、全部四类**原始 token** 的 gate，包含被丢弃的零值；对总数求一个全局平均，不分别限制每层：
+
+```text
+r = sum(g) / 原始 token-layer 总数
+loss = task_loss + budget_weight * (r - keep_ratio)^2
+```
+
+DDP 在每次 forward 中对各卡的 gate 总和、token 总数做归约，再计算约束。梯度累积沿用现有入口，对各 microbatch 的 loss 累积；不是先合并整个累积窗口的 gate 再平方。动态路由可能导致部分 LoRA 当步未使用，因此入口自动开启 DDP `find_unused_parameters`。
+
+训练示例（保留其他实际服务器配置）：
+
+```bash
+bash train.sh \
+  --lora_checkpoint /path/to/current_style_lora.safetensors \
+  --token-prune-keep-ratio 0.8 \
+  --token-prune-budget-weight 1.0 \
+  --token-prune-temperature 1.0 \
+  --token-prune-initial-keep-probability 0.95 \
+  --gradient_accumulation_steps 4 \
+  --output_path ./models/style_transfer/token_keep08
+```
+
+`keep-ratio` 是目标**保留比例**，0.8 表示期望保留 80% 的 token-layer 计算机会。它不是参数量、精确 FLOPs 或耗时比例。`temperature` 调节训练时的梯度近似；`initial-keep-probability` 只用于新 router 初始化。LoRA rank/目标模块须与初始化 checkpoint 一致。
+
+每个 `step-*.safetensors` 同时包含更新后的同一组 LoRA 和 `token_prune_routers.*` 权重；不另加第二组 LoRA。`train.sh` 原有的 `--remove_prefix_in_ckpt pipe.dit.` 保持不变；直接运行训练入口时，token 模式也默认使用这个前缀设置，保证文件可直接加载。继续训练直接把该合并 checkpoint 传入 `--lora_checkpoint`，router 一起恢复。此参数初始化权重，不恢复 optimizer/步数。输出目录另有 `token_prune.json`，记录目标比例、损失权重和 router 配置。
+
+训练日志保留总 `loss`，增加 `task_loss`、`token_prune/budget_loss`、`token_prune/weighted_budget_loss`、`token_prune/keep_ratio`、`token_prune/argmax_keep_ratio` 和目标比例。**Gumbel 采样的保留率与确定性 argmax 保留率可能不同**；后者在训练 hidden state 上统计，用于诊断，正式推理仍需实测。不能只看训练预算 loss 达标就认定推理已经达到同样比例。
+
+在原推理命令中传入同一个合并 checkpoint，并增加开关：
+
+```bash
+python infer.py \
+  --lora-path ./models/style_transfer/token_keep08/step-2000.safetensors \
+  --token-prune --style-kv-mode cached \
+  --alpha 1 --steps 4 --cfg 1 \
+  --output-dir ./datasets/outputs/token_keep08
+```
+
+推理 router 使用确定性 argmax，不再采样。没有推理 top-k 配额，也不会根据训练目标比例重新挑选 token。`--alpha` 只缩放 LoRA，不缩放 router；保存/回载一致性使用 alpha=1，改变 LoRA 强度后要重新评估路由比例和质量。`infer_state.json` / `timing.json` 记录每张图最后一个 DiT 去噪时间步的各层保留数，包含该时间步缓存中的 text/style；冷缓存/热缓存计时继续分开记录。完整基模权重仍驻留，实际延迟还受 router、gather/scatter 开销及注意力后端影响。
+
+Python 接入：
+
+```python
+from patch_style_kv_cache import attach_style_kv_cache
+from patch_token_prune import attach_token_prune
+
+# 训练：pipe 已初始化同一组 LoRA；checkpoint 可为普通 LoRA 或 LoRA+router。
+attach_style_kv_cache(pipe, "isolated")
+controller = attach_token_prune(pipe, keep_ratio=0.8, checkpoint=lora_checkpoint, trainable=True)
+# 正常 forward 后，由训练入口将 controller.budget_loss()[0] 乘 budget_weight 加入任务 loss。
+
+# 推理：重新加载 pipe，并用原有 pipe.load_lora 加载同一个合并 checkpoint。
+# attach_style_kv_cache(pipe, "cached")
+# controller = attach_token_prune(pipe, checkpoint=combined_checkpoint, trainable=False)
+```
+
+只支持现有的 CFG 1、每卡一个内容/风格对。`controller.load_routers(...)` 会清空旧条件 KV；手动修改 LoRA/模型权重后仍需 `pipe.style_kv_cache.clear()`。本地测试覆盖真实小型 block 的全保留等价、稀疏缓存一致性、空选择、位置恢复、跳过后再参与、任务/预算梯度、checkpoint 重算和合并权重回载；真实 4B 的质量和 GPU 延迟需在服务器验证。
