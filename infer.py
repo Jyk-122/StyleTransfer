@@ -39,7 +39,7 @@ def parser():
     p.add_argument("--prompt-embedding-path", type=Path, help="Fixed prompt cache; skip text encoder/tokenizer (CFG 1)")
     p.add_argument("--warmup-runs", type=int, default=0, help="Warmup calls excluded from timing; use 1+ for comparisons")
     p.add_argument("--profile-components", action="store_true",
-                   help="Time VAE, DiT (KV construction/cached compute/regular), decode and total; estimate style VAE cache savings")
+                   help="Time VAE, DiT phases and attention/MLP/fused projections, decode and total; estimate style VAE cache savings")
     p.add_argument("--style-kv-mode", choices=("off", "isolated", "cached"), default=None,
                    help="Joint text/style attention (CFG 1); default: cached with layer/token pruning, off otherwise")
     p.add_argument("--layer-prune-scores", type=Path,

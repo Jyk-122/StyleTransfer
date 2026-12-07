@@ -140,6 +140,34 @@ LoRA checkpoint 的参数名保持原样；推理新 checkpoint 时仍需显式�
 
 预热仍被排除：如果只有一种风格且 `--warmup-runs 1`，缓存已在预热时建立，正式样本的 `cache_build` 为 0 是正常结果。要记录首次建立，可使用 `--warmup-runs 0`，但首次调用也可能包含 GPU 内核初始化等冷启动开销。比较不同运行时保持预热设置一致，并使用新的 `--output-dir`。
 
+### 查看 DiT 中 attention 与 MLP 的耗时
+
+仍使用 `--profile-components`，无需增加新开关。终端和 `timing.json` 的 `component_profile.dit_compute` 会列出以下互不重复的分项：
+
+| 分项 | 测量范围 |
+|---|---|
+| `attention_core_and_layout` | attention 模块扣除下列投影和 MLP 后的时间；包含 attention 运算、QK norm、RoPE、K/V 拼接/提取、类型转换和布局操作，**不是纯 attention kernel 时间** |
+| `attention_projections` | 双流 block 中独立的 Q/K/V 和 attention 输出投影，覆盖图像与文本两路 |
+| `mlp_unfused` | 双流 block 的完整 MLP，以及单流 block 的 SwiGLU 激活 |
+| `fused_input_projection` | 单流 block 的 QKV + MLP 输入融合投影 |
+| `fused_output_projection` | 单流 block 的 attention + MLP 输出融合投影 |
+| `other` | 其余 DiT 计算，包括输入/输出映射、调制、残差及启用时的 router 等 |
+
+Klein 单流 block 的投影同时服务于 attention 和 MLP，不能把整个名为 `attn` 的模块都计为 attention。计时保留原来的融合矩阵乘法；上表分别给出各个实测区间。
+
+终端的 **`Estimated branch shares: attention …%, MLP …%, other …%`** 用于比较两条分支的总体开销：在独立部分的实测值上，把每个融合投影的耗时按两条分支的矩阵乘法计算量分摊。Klein 4B 中，输入投影分给 attention 的比例是 1/3，输出投影是 1/4，剩余部分归入 MLP。这是**归因估算**，不代表把矩阵乘法实际拆开后的耗时，也不能直接当作某种压缩算法的加速比。
+
+新 JSON 字段：
+
+- `component_profile.dit_compute.mean_seconds` / `percent_of_dit`：实测分项的每张图片均值及占 DiT 时间的比例。
+- `estimated_mean_seconds` / `estimated_percent_of_dit`：融合投影分摊后的 attention、MLP、other 估算。
+- `by_phase.cache_build` / `by_phase.cached_compute` / `by_phase.regular`：相同结构，分别按阶段统计；每个阶段的占比以该阶段 DiT 时间为分母。不存在的阶段耗时为 0、占比为 null。
+- `component_profile.samples[i].dit_compute`：逐图片数据，使用 `seconds` / `estimated_seconds` 字段；`infer_state.json` 中也保存同样的内容。
+
+**当前缓存方案优先看 `by_phase.cached_compute`**，这部分是生成/内容 token 读取条件 K/V 时的计算；缓存建立单独看 `cache_build`。如果要判断只压缩 K/V 或稀疏 attention 是否值得尝试，应重点看 `attention_core_and_layout`，因为它们通常不会节省 QKV 投影和 MLP；该分项仍包含其他操作，不能全部视为可节省时间。
+
+CUDA 下细分计时使用当前 stream 的 events，复用外层已有的同步，不在每个模块之间强制同步；CPU 使用 wall time，MPS 等其他后端逐区间同步。因此新分项的 `total` 与外层 DiT 同步 wall time 使用不同计时边界，不要求完全相等。CUDA event 区间仍包含提交间隙、等待和插桩开销，不能当作纯 GPU kernel 耗时总和。此功能用于定位计算占比；实际端到端延迟另用不带 `--profile-components` 的运行测量。
+
 按 BF16、25 层、隐藏维度 3072、512 个文本 token 估算，文本 + 风格 K/V 的 4 步缓存：风格 512×512 约 **1.76 GiB**，风格 1024×1024 约 **5.27 GiB**；不含权重、激活和临时张量。相比仅缓存风格，512 个文本 token 在 4 步合计增加约 600 MiB。缩短 prompt 的最大序列长度会按实际 token 数减少这部分存储。
 
 本地开发检查放在已忽略的 `dev_tests/`。小型真实 DiT 验证了联合隔离注意力与显式 mask 的输出/梯度、文本与风格双向交互、静态分支不依赖生成/内容、缓存逐步预测、跨内容复用、prompt/文本位置/风格变化时失效、无 text encoder 推理、LoRA 反传、gradient checkpointing 和计时口径。未验证 H20 实际速度或正式模型的风格迁移质量。

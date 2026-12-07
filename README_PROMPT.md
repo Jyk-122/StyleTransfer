@@ -152,6 +152,8 @@ CUDA_VISIBLE_DEVICES=0 python infer.py \
 
 CUDA 在计时边界同步，防止把异步计算的提交时间当成执行时间。同步和计时包装本身会带来额外开销，因此该模式用于组件占比分析；普通推理延迟可另开输出目录、不加此开关测量。预热针对首个待生成组合；其他输入形状的首次调用仍可能包含初始化开销。
 
+同一开关还会输出 DiT 的 attention、MLP、单流融合投影及其他计算的细分耗时，并分别统计 KV 建立和读取缓存的阶段。CUDA 内部区间使用 events，不逐模块同步。单流投影同时服务 attention 和 MLP，因此同时报告独立的实测分项与按矩阵计算量分摊的分支估算；字段和计时口径见 [KV cache 文档的耗时说明](README_KVCACHE.md#查看-dit-中-attention-与-mlp-的耗时)。
+
 `style_vae_cache_estimate` 是缓存已命中时的理想估计：
 
 ```text
