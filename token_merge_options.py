@@ -5,9 +5,13 @@ import math
 import re
 
 
+TOKEN_MERGE_ALGORITHMS = ("tomesd", "toma", "tomesd_mlerp")
+
+
 def add_token_merge_arguments(parser):
-    parser.add_argument("--token-merge-algorithm", choices=("tomesd", "toma"), default=None,
-                        help="Enable MLP-only local token merging; attention and text/style stay full length.")
+    parser.add_argument("--token-merge-algorithm", choices=TOKEN_MERGE_ALGORITHMS, default=None,
+                        help="Enable MLP-only local token merging; tomesd_mlerp uses ToMeSD routing with "
+                             "maximum-norm aggregation. Attention and text/style stay full length.")
     parser.add_argument("--token-merge-ratio", type=float, default=None,
                         help="Fraction of output/content tokens REMOVED, separately per role; 0 is an exact bypass.")
     parser.add_argument("--token-merge-layers", default="all",
@@ -37,11 +41,11 @@ def validate_token_merge_options(algorithm=None, ratio=None, layers="all"):
         if ratio is not None or terms != ["all"]:
             raise ValueError("Token merging options require --token-merge-algorithm")
         return None
-    if algorithm not in ("tomesd", "toma"):
-        raise ValueError("Token merging algorithm must be tomesd or toma")
+    if algorithm not in TOKEN_MERGE_ALGORITHMS:
+        raise ValueError(f"Token merging algorithm must be one of {', '.join(TOKEN_MERGE_ALGORITHMS)}")
     if ratio is None or isinstance(ratio, bool) or not math.isfinite(ratio) or not 0 <= ratio < 1:
         raise ValueError("--token-merge-ratio must be finite and in [0, 1); it is the removed fraction")
-    if algorithm == "tomesd" and ratio > 0.75:
+    if algorithm in ("tomesd", "tomesd_mlerp") and ratio > 0.75:
         raise ValueError("Local ToMeSD keeps one anchor per 2x2 cell; its maximum ratio is 0.75")
     return {"algorithm": algorithm, "ratio": float(ratio), "layers": ",".join(terms),
             "scope": "mlp", "roles": ["output", "content"], "window_size": 4}

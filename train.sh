@@ -5,7 +5,8 @@
 # bash train.sh --lora_checkpoint /path/to/style_lora.safetensors \
 #   --token-merge-algorithm tomesd --token-merge-ratio 0.25 \
 #   --output_path ./models/style_transfer/merge_tomesd025
-# Use toma for local matrix merging. Default layers: all; select e.g.
+# Use toma for local matrix merging, or tomesd_mlerp for ToMeSD + MLERP.
+# Default layers: all; select e.g.
 # --token-merge-layers double_0-4,single_5-19. Ratio means REMOVED tokens.
 # Static layer skipping (weights/IDs stay intact) + continuation of the SAME LoRA:
 # bash train.sh --lora_checkpoint /path/to/style_lora.safetensors \

@@ -1,9 +1,10 @@
 """Instance-local, MLP-only token merging for text_style_kvcache Klein.
 
 Local ToMeSD: one deterministic anchor per 2x2 cell, cosine matching restricted
-to a 4x4 tile, then a per-role global removal budget. Local ToMA: greedy facility
-location inside 4x4 tiles and matrix merge/unmerge (assignment scale 1000).
-Neither algorithm mixes output/content, changes attention/RoPE, nor adds weights.
+to a 4x4 tile, then a per-role global removal budget. ToMeSD+MLERP uses the same
+routing with maximum-norm aggregation. Local ToMA: greedy facility location
+inside 4x4 tiles and matrix merge/unmerge (assignment scale 1000).
+None of these algorithms mixes output/content, changes attention/RoPE, or adds weights.
 References and deliberate adaptations are documented in README_PATCHES.md.
 """
 from __future__ import annotations
@@ -18,6 +19,9 @@ from diffsynth.core.attention import attention_forward
 from diffsynth.models.flux2_dit import apply_rotary_emb
 from patch_style_kv_cache import _attention as isolated_attention
 from token_merge_options import validate_token_merge_options, resolve_token_merge_layers
+
+
+MLERP_EPS = 1e-6
 
 
 @dataclass(frozen=True)
@@ -77,17 +81,33 @@ class IdentityPlan:
 
 
 class HardPlan:
-    def __init__(self, group, output_count):
+    def __init__(self, group, output_count, *, mlerp=False):
         self.group = group  # [batch, original N] -> short-sequence index
+        self.mlerp = mlerp
         self.input_count, self.output_count = group.shape[1], output_count
         self.mass = torch.zeros(group.shape[0], output_count, device=group.device, dtype=torch.float32)
         self.mass.scatter_add_(1, group, torch.ones_like(group, dtype=torch.float32))
 
     def merge(self, x):
         # Accumulate small groups in fp32, then restore the model dtype.
+        values = x.float()
         out = torch.zeros(x.shape[0], self.output_count, x.shape[-1], device=x.device, dtype=torch.float32)
-        out.scatter_add_(1, self.group[..., None].expand_as(x), x.float())
-        return (out / self.mass[..., None]).to(x.dtype)
+        out.scatter_add_(1, self.group[..., None].expand_as(x), values)
+        mean = out / self.mass[..., None]
+        if self.mlerp:
+            # ToFu MLERP: direction of the mean, magnitude of the largest member
+            # (including the destination). Norms remain differentiable here;
+            # only the discrete route in tomesd_plan is built under no_grad.
+            norms = torch.linalg.vector_norm(values, dim=-1)
+            max_norm = torch.zeros_like(self.mass)
+            max_norm.scatter_reduce_(1, self.group, norms, reduce="amax", include_self=False)
+            mean_norm = torch.linalg.vector_norm(mean, dim=-1)
+            scale = max_norm / mean_norm.clamp_min(MLERP_EPS)
+            # A cancelled/near-zero mean has no reliable direction. Keep the
+            # mean in that case, also preserving zero and tiny singleton tokens.
+            scale = torch.where(mean_norm > MLERP_EPS, scale, torch.ones_like(scale))
+            mean = mean * scale[..., None]
+        return mean.to(x.dtype)
 
     def unmerge(self, x):
         return x.gather(1, self.group[..., None].expand(-1, -1, x.shape[-1]))
@@ -189,7 +209,7 @@ def _tile_geometry(height, width, ratio, device):
 
 
 @torch.no_grad()
-def tomesd_plan(x, groups, remove_count):
+def tomesd_plan(x, groups, remove_count, *, mlerp=False):
     scores, sources, destinations = [], [], []
     metric = F.normalize(x.float(), dim=-1)
     for src, dst in groups:
@@ -212,7 +232,7 @@ def tomesd_plan(x, groups, remove_count):
     kept = (positions + dropped * n).argsort(dim=1)[:, :n - remove_count]
     group = torch.zeros_like(positions).scatter(1, kept, positions[:, :n - remove_count])
     group.scatter_(1, src, group.gather(1, dst))
-    return HardPlan(group, n - remove_count)
+    return HardPlan(group, n - remove_count, mlerp=mlerp)
 
 
 @torch.no_grad()
@@ -301,10 +321,13 @@ class TokenMerge:
         self.last_counts = {}
 
     def config(self):
-        return {**self.options, "selected_layers": self.selected_layers,
-                "tomesd_anchor": "top_left_per_2x2", "toma_assignment_scale": 1000.0,
-                "pattern_reuse": False, "trainable_parameters": 0,
-                "attention": "full", "text_style": "unmerged", "version": 1}
+        config = {**self.options, "selected_layers": self.selected_layers,
+                  "tomesd_anchor": "top_left_per_2x2", "toma_assignment_scale": 1000.0,
+                  "pattern_reuse": False, "trainable_parameters": 0,
+                  "attention": "full", "text_style": "unmerged", "version": 1}
+        if self.options["algorithm"] == "tomesd_mlerp":
+            config.update(aggregation="mlerp_max_norm", mlerp_epsilon=MLERP_EPS, mlerp_near_zero="mean")
+        return config
 
     def stats(self):
         return {**self.config(), "last_forward_mlp_tokens": dict(self.last_counts)}
@@ -324,8 +347,10 @@ class TokenMerge:
                     self.geometry[key] = _tile_geometry(grid.height, grid.width, self.options["ratio"], x.device)
                 hard_groups, capacity, matrix_groups = self.geometry[key]
                 remove = min(int(self.options["ratio"] * grid.count), capacity)
-                if self.options["algorithm"] == "tomesd":
-                    plan = tomesd_plan(segment, hard_groups, remove) if remove else IdentityPlan(grid.count)
+                if self.options["algorithm"] in ("tomesd", "tomesd_mlerp"):
+                    plan = (tomesd_plan(segment, hard_groups, remove,
+                                        mlerp=self.options["algorithm"] == "tomesd_mlerp")
+                            if remove else IdentityPlan(grid.count))
                 else:
                     plan = toma_plan(segment, matrix_groups)
             parts.append((grid.count, plan))
