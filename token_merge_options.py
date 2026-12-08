@@ -15,8 +15,8 @@ def add_token_merge_arguments(parser):
     parser.add_argument("--token-merge-ratio-mlp", type=float, default=0.0,
                         help="Fraction of output/content tokens REMOVED before MLP; 0 disables MLP merging.")
     parser.add_argument("--token-merge-ratio-attn", type=float, default=0.0,
-                        help="Fraction of output/content tokens REMOVED before Q/K/V projection; "
-                             "0 disables attention merging. Text/style are never merged.")
+                        help="Fraction of text/style tokens REMOVED separately before Q/K/V projection; "
+                             "0 disables attention merging. Output/content attention tokens stay full length.")
     parser.add_argument("--token-merge-layers", default="all",
                         help="all (default), double, single, or comma-separated zero-based IDs/ranges, "
                              "e.g. double_0-4,single_5-19")
@@ -55,7 +55,7 @@ def validate_token_merge_options(algorithm="tomesd", ratio_mlp=0.0, ratio_attn=0
         return None
     return {"algorithm": algorithm, "ratio_mlp": float(ratio_mlp), "ratio_attn": float(ratio_attn),
             "layers": ",".join(terms), "scope": "attn_mlp" if ratio_attn and ratio_mlp else "attn" if ratio_attn else "mlp",
-            "roles": ["output", "content"], "window_size": 4}
+            "mlp_roles": ["output", "content"], "attn_roles": ["text", "style"], "window_size": 4}
 
 
 def resolve_token_merge_layers(layers, double_count, single_count):

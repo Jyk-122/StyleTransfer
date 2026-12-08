@@ -16,7 +16,7 @@ import torch
 COMPONENTS = ("content_vae", "style_vae", "dit", "decode")
 DIT_PHASES = ("cache_build", "cached_compute", "regular")
 DIT_COMPUTE_PARTS = ("attention_core_and_layout", "attention_projections", "mlp_unfused",
-                     "fused_input_projection", "fused_output_projection", "token_merge_shared", "other")
+                     "fused_input_projection", "fused_output_projection", "other")
 DIT_BRANCHES = ("attention", "mlp", "other")
 
 
@@ -103,9 +103,6 @@ class _DiTComputeTimer:
                                        ("_token_merge_plan", "single_mlp"),
                                        ("_token_merge_mlp", "single_mlp")):
                     stack.enter_context(_wrap_method(attn, name, partial(self.measure, category, 0.0)))
-                for name in ("_token_merge_shared_prepare", "_token_merge_shared_unmerge"):
-                    if hasattr(attn, name):
-                        stack.enter_context(_wrap_method(attn, name, partial(self.measure, "token_merge_shared", 0.0)))
 
     def measure(self, category, attention_fraction, method, *args, **kwargs):
         if category == "mlp_activation" and self.inside_single_mlp:
@@ -150,7 +147,7 @@ class _DiTComputeTimer:
 
         def partition(values):
             sums = {name: 0.0 for name in ("total", "attention", "attention_projections", "mlp", "mlp_activation", "single_mlp",
-                                           "fused_input_projection", "fused_output_projection", "token_merge_shared")}
+                                           "fused_input_projection", "fused_output_projection")}
             fused_attention = 0.0
             for _, category, fraction, elapsed in values:
                 sums[category] += elapsed
@@ -158,20 +155,18 @@ class _DiTComputeTimer:
             fused = sums["fused_input_projection"] + sums["fused_output_projection"]
             seconds = {
                 "attention_core_and_layout": max(0.0, sums["attention"] - sums["attention_projections"]
-                                                  - fused - sums["mlp_activation"] - sums["single_mlp"]
-                                                  - sums["token_merge_shared"]),
+                                                  - fused - sums["mlp_activation"] - sums["single_mlp"]),
                 "attention_projections": sums["attention_projections"],
                 "mlp_unfused": sums["mlp"] + sums["mlp_activation"] + sums["single_mlp"],
                 "fused_input_projection": sums["fused_input_projection"],
                 "fused_output_projection": sums["fused_output_projection"],
-                "token_merge_shared": sums["token_merge_shared"],
             }
             seconds["other"] = max(0.0, sums["total"] - sum(seconds.values()))
             seconds["total"] = sums["total"]
             estimated = {
                 "attention": seconds["attention_core_and_layout"] + seconds["attention_projections"] + fused_attention,
                 "mlp": seconds["mlp_unfused"] + fused - fused_attention,
-                "other": seconds["other"] + seconds["token_merge_shared"], "total": seconds["total"],
+                "other": seconds["other"], "total": seconds["total"],
             }
             return {"seconds": seconds, "estimated_seconds": estimated}
 
@@ -386,7 +381,6 @@ def print_profile_summary(report):
                 print(f"    Estimated branch shares: attention {shares['attention']:.2f}%, "
                       f"MLP {shares['mlp']:.2f}%, other {shares['other']:.2f}%")
         print("  attention_core_and_layout includes RoPE/QK norm/KV handling and attention-only merging, not just attention kernels.\n"
-              "  token_merge_shared measures shared single-stream routing/merge/unmerge; included in estimated other.\n"
               "  Estimated branch shares allocate fused projections by matrix FLOPs; not measured branch latencies.")
     estimate = report["style_vae_cache_estimate"]
     print(f"Ideal style VAE cache hit: {estimate['estimated_total_seconds']:.4f} s, "

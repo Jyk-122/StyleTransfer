@@ -227,7 +227,7 @@ def main(argv=None):
         write_json(args.output_dir / "token_merge.json", merge_controller.config())
         print(f"Token merging: {args.token_merge_algorithm}, removed ratios "
               f"MLP={args.token_merge_ratio_mlp:g}, attention={args.token_merge_ratio_attn:g}, "
-              f"{len(merge_controller.selected_layers)} layers; text/style stay full length.", flush=True)
+              f"{len(merge_controller.selected_layers)} layers; attention targets text/style, MLP targets output/content.", flush=True)
     if args.device.startswith("cuda"):
         torch.cuda.synchronize(args.device)
     load_seconds = time.perf_counter() - load_start
