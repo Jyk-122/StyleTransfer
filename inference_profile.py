@@ -65,6 +65,7 @@ class _DiTComputeTimer:
         self.phase = None
         self.records = []
         self.enabled = False
+        self.inside_single_mlp = False
 
     def attach(self, stack):
         doubles = list(getattr(self.dit, "transformer_blocks", ()))
@@ -94,8 +95,27 @@ class _DiTComputeTimer:
             wrap(attn.to_qkv_mlp_proj, "fused_input_projection", qkv_width / (qkv_width + mlp_width))
             wrap(attn.to_out, "fused_output_projection", attn.inner_dim / (attn.inner_dim + attn.mlp_hidden_dim))
             wrap(attn.mlp_act_fn, "mlp_activation")
+            if hasattr(attn, "_token_merge_qkv"):
+                # These slices use the existing Parameter objects directly;
+                # timing only Linear.forward would miss both projections.
+                for name, category in (("_token_merge_qkv", "attention_projections"),
+                                       ("_token_merge_attention_output", "attention_projections"),
+                                       ("_token_merge_plan", "single_mlp"),
+                                       ("_token_merge_mlp", "single_mlp")):
+                    stack.enter_context(_wrap_method(attn, name, partial(self.measure, category, 0.0)))
 
     def measure(self, category, attention_fraction, method, *args, **kwargs):
+        if category == "mlp_activation" and self.inside_single_mlp:
+            return method(*args, **kwargs)
+        if category == "single_mlp":
+            self.inside_single_mlp = True
+            try:
+                return self._measure(category, attention_fraction, method, *args, **kwargs)
+            finally:
+                self.inside_single_mlp = False
+        return self._measure(category, attention_fraction, method, *args, **kwargs)
+
+    def _measure(self, category, attention_fraction, method, *args, **kwargs):
         if not self.enabled or self.phase is None:
             return method(*args, **kwargs)
         if self.device.type == "cuda":
@@ -126,7 +146,7 @@ class _DiTComputeTimer:
                    for phase, category, fraction, start, end in self.records]
 
         def partition(values):
-            sums = {name: 0.0 for name in ("total", "attention", "attention_projections", "mlp", "mlp_activation",
+            sums = {name: 0.0 for name in ("total", "attention", "attention_projections", "mlp", "mlp_activation", "single_mlp",
                                            "fused_input_projection", "fused_output_projection")}
             fused_attention = 0.0
             for _, category, fraction, elapsed in values:
@@ -135,9 +155,9 @@ class _DiTComputeTimer:
             fused = sums["fused_input_projection"] + sums["fused_output_projection"]
             seconds = {
                 "attention_core_and_layout": max(0.0, sums["attention"] - sums["attention_projections"]
-                                                  - fused - sums["mlp_activation"]),
+                                                  - fused - sums["mlp_activation"] - sums["single_mlp"]),
                 "attention_projections": sums["attention_projections"],
-                "mlp_unfused": sums["mlp"] + sums["mlp_activation"],
+                "mlp_unfused": sums["mlp"] + sums["mlp_activation"] + sums["single_mlp"],
                 "fused_input_projection": sums["fused_input_projection"],
                 "fused_output_projection": sums["fused_output_projection"],
             }
@@ -245,14 +265,16 @@ def _summarize_dit_compute(samples):
 
     return {
         "methods": sorted({value["method"] for value in values}), "sample_count": len(values),
-        "scope": "Scoped module intervals; no change to model math, fused projections or attention backend. "
+        "scope": "Scoped module intervals; instrumentation preserves the selected model/patch math and attention backend. "
                  "CUDA uses current-stream events without per-module synchronization; includes launch/idle gaps "
                  "and instrumentation overhead, not a sum of kernel times. CPU uses wall time; other backends "
                  "synchronize each interval. This clock differs from the outer component wall clock. "
                  "attention_core_and_layout is attention-module time excluding measured projections and MLP: "
                  "includes QK normalization, RoPE, KV concatenation/extraction, casts and layout operations. "
                  "It is not pure QK/softmax/AV kernel time. mlp_unfused includes double-stream FFNs and "
-                 "single-stream activation only. Fused single-stream input/output projections are separate. "
+                 "single-stream activation, or the full split MLP when token merging is enabled (including "
+                 "matching/merge/unmerge). Split QKV/output slices count as attention_projections; "
+                 "unmodified fused single-stream input/output projections are separate. "
                  "Other covers the remaining DiT time, including embeddings, modulation, residuals and routers. "
                  "Phase means include zeros for absent phases; percentages use that phase's DiT interval sum.",
         "estimate_method": "Branch estimates allocate each fused GEMM's measured time by its attention/MLP "

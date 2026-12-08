@@ -16,6 +16,7 @@ import time
 from eval.common import fingerprint, local_model_identity, read_image, runtime_versions, sha256_file, write_json, write_jsonl
 from eval.generate import make_pipeline
 from image_sizes import add_reference_size_arguments, prepare_reference_images, reference_size_settings
+from token_merge_options import add_token_merge_arguments, validate_token_merge_options
 
 PROMPT = ("Transfer the visual style of image 2 to image 1 while preserving the content, "
           "structure, objects and layout of image 1.")
@@ -41,13 +42,14 @@ def parser():
     p.add_argument("--profile-components", action="store_true",
                    help="Time VAE, DiT phases and attention/MLP/fused projections, decode and total; estimate style VAE cache savings")
     p.add_argument("--style-kv-mode", choices=("off", "isolated", "cached"), default=None,
-                   help="Joint text/style attention (CFG 1); default: cached with layer/token pruning, off otherwise")
+                   help="Joint text/style attention (CFG 1); default: cached with pruning/merging, off otherwise")
     p.add_argument("--layer-prune-scores", type=Path,
                    help="Skip low-scored blocks using Amber/TinyFusion importance .safetensors; preserve layer IDs")
     p.add_argument("--target-params-b", type=float,
                    help="Active DiT base parameters in billions; all weights stay loaded. Requires --layer-prune-scores")
     p.add_argument("--token-prune", action="store_true",
                    help="Gather tokens using learned deterministic routers from the SAME --lora-path checkpoint")
+    add_token_merge_arguments(p)
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--steps", type=int, default=4)
     p.add_argument("--cfg", type=float, default=1.0)
@@ -62,7 +64,8 @@ def parser():
 
 def build_cases(args):
     reference_sizes = reference_size_settings(args)
-    style_kv_mode = args.style_kv_mode or ("cached" if args.layer_prune_scores or args.token_prune else "off")
+    merging = validate_token_merge_options(args.token_merge_algorithm, args.token_merge_ratio, args.token_merge_layers)
+    style_kv_mode = args.style_kv_mode or ("cached" if args.layer_prune_scores or args.token_prune or merging else "off")
     settings = {key: getattr(args, key) for key in ("alpha", "seed", "steps", "cfg", "height", "width", "dtype", "device")}
     settings.update(model_path=str(args.model_path), lora_path=str(args.lora_path) if args.lora_path else None,
                     alpha=args.alpha if args.lora_path else 0.0, output_format="raw_png",
@@ -70,6 +73,7 @@ def build_cases(args):
                     style_kv_mode=style_kv_mode,
                     style_kv_scope="text_style" if style_kv_mode != "off" else None,
                     token_prune=args.token_prune,
+                    token_merge=merging,
                     layer_prune={"importance_path": str(args.layer_prune_scores),
                                  "importance_sha256": sha256_file(args.layer_prune_scores),
                                  "target_params_b": args.target_params_b} if args.layer_prune_scores else None,
@@ -110,9 +114,13 @@ def save_outputs(output_dir, row, content, style, result, size):
 
 def main(argv=None):
     args = parser().parse_args(argv)
+    merging = validate_token_merge_options(args.token_merge_algorithm, args.token_merge_ratio, args.token_merge_layers)
     if (args.layer_prune_scores is None) != (args.target_params_b is None):
         raise ValueError("Use --layer-prune-scores and --target-params-b together")
-    args.style_kv_mode = args.style_kv_mode or ("cached" if args.layer_prune_scores or args.token_prune else "off")
+    args.style_kv_mode = args.style_kv_mode or ("cached" if args.layer_prune_scores or args.token_prune or merging else "off")
+    if merging is not None:
+        if args.style_kv_mode == "off" or args.token_prune or args.layer_prune_scores is not None:
+            raise ValueError("Token merging requires text_style_kvcache; run it separately from token/layer pruning")
     if args.token_prune:
         if args.layer_prune_scores is not None or args.no_lora or args.style_kv_mode == "off":
             raise ValueError("Token pruning requires the LoRA+router checkpoint and text_style_kvcache; "
@@ -161,7 +169,7 @@ def main(argv=None):
                      "lora_sha256": sha256_file(args.lora_path) if args.lora_path else None,
                      "model_identity": local_model_identity(args.model_path), "runtime": runtime_versions(),
                      "implementation": {name: sha256_file(root / name) for name in (
-                         "infer.py", "eval/generate.py", "eval/common.py", "diffsynth/pipelines/flux2_image.py", "diffsynth/models/flux2_dit.py", "fixed_prompt.py", "image_sizes.py", "inference_profile.py", "patch_style_kv_cache.py", "patch_layer_prune.py", "patch_token_prune.py")}}
+                         "infer.py", "eval/generate.py", "eval/common.py", "diffsynth/pipelines/flux2_image.py", "diffsynth/models/flux2_dit.py", "fixed_prompt.py", "image_sizes.py", "inference_profile.py", "patch_style_kv_cache.py", "patch_layer_prune.py", "patch_token_prune.py", "patch_token_merge.py", "token_merge_options.py")}}
     identity = fingerprint(specification)
     config_path = args.output_dir / "infer_config.json"
     if config_path.exists():
@@ -208,6 +216,14 @@ def main(argv=None):
     if args.token_prune:
         token_controller = attach_token_prune(pipe, checkpoint=args.lora_path, trainable=False)
         print("Token pruning: learned argmax routers; text/style selection is cached with K/V.", flush=True)
+    merge_controller = None
+    if merging is not None:
+        from patch_token_merge import attach_token_merge
+        merge_controller = attach_token_merge(pipe, args.token_merge_algorithm, args.token_merge_ratio,
+                                              args.token_merge_layers)
+        write_json(args.output_dir / "token_merge.json", merge_controller.config())
+        print(f"MLP token merging: {args.token_merge_algorithm}, removed ratio {args.token_merge_ratio:g}, "
+              f"{len(merge_controller.selected_layers)} layers; attention stays full length.", flush=True)
     if args.device.startswith("cuda"):
         torch.cuda.synchronize(args.device)
     load_seconds = time.perf_counter() - load_start
@@ -257,6 +273,8 @@ def main(argv=None):
                 style_kv_samples.append({"id": row["id"], "pipeline_seconds": elapsed, **kv_stats})
             if token_controller is not None:
                 state[row["id"]]["token_prune"] = token_controller.stats()
+            if merge_controller is not None:
+                state[row["id"]]["token_merge"] = merge_controller.stats()
         except Exception as exc:
             state[row["id"]] = {"status": "error", "error": f"{type(exc).__name__}: {exc}"}
             print(f"{row['id']}: {exc}", file=sys.stderr)
@@ -283,6 +301,9 @@ def main(argv=None):
         "median_pipeline_seconds": statistics.median(times) if times else None,
         "component_profile": component_report,
         "layer_prune": prune_report.stats() if prune_report is not None else None,
+        "token_merge": {"config": merge_controller.config() if merge_controller is not None else None,
+                        "samples": [{"id": row["id"], **state[row["id"]]["token_merge"]}
+                                    for row in pending if "token_merge" in state.get(row["id"], {})]},
         "token_prune": {"enabled": args.token_prune,
                         "samples": [{"id": row["id"], **state[row["id"]]["token_prune"]}
                                     for row in pending if "token_prune" in state.get(row["id"], {})]},

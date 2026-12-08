@@ -207,8 +207,8 @@ def attach_layer_prune(model, importance_path=None, target_params_b=None):
         raise ValueError("Expected a Flux2DiT module or a pipeline with .dit")
     if hasattr(dit, "layer_prune"):
         raise ValueError("Layer pruning is already attached; reload the original model to change the budget")
-    if hasattr(dit, "token_prune"):
-        raise ValueError("Combining layer and token pruning is not supported; use separate model instances")
+    if hasattr(dit, "token_prune") or hasattr(dit, "token_merge"):
+        raise ValueError("Combining layer pruning with token pruning/merging is not supported; use separate model instances")
     counts, shared, total = _inventory(dit)
     scores, metadata, digest = read_layer_importance(importance_path)
     if set(scores) != set(counts):

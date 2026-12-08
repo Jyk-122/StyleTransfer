@@ -456,8 +456,8 @@ def attach_token_prune(model, keep_ratio=None, budget_weight=1.0, temperature=1.
                          content_output_budget_weight=content_output_budget_weight, text_style_budget_weight=text_style_budget_weight)
     validate_token_prune_options(keep_ratio, budget_weight, temperature, initial_keep_probability, **group_options)
     dit = model.dit if hasattr(model, "dit") else model
-    if hasattr(dit, "token_prune") or hasattr(dit, "layer_prune"):
-        raise ValueError("Attach token pruning only once; combining layer and token pruning is not supported")
+    if hasattr(dit, "token_prune") or hasattr(dit, "layer_prune") or hasattr(dit, "token_merge"):
+        raise ValueError("Attach token pruning only once; combining layer/token pruning or token merging is not supported")
     cache = getattr(dit, "_style_kv_cache_controller", None)
     if cache is None or (trainable and cache.mode != "isolated"):
         raise ValueError("Attach text_style_kvcache first; training requires isolated mode")

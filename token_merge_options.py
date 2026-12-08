@@ -1,0 +1,71 @@
+"""Lightweight CLI validation, also usable by infer.py --plan-only without torch."""
+from __future__ import annotations
+
+import math
+import re
+
+
+def add_token_merge_arguments(parser):
+    parser.add_argument("--token-merge-algorithm", choices=("tomesd", "toma"), default=None,
+                        help="Enable MLP-only local token merging; attention and text/style stay full length.")
+    parser.add_argument("--token-merge-ratio", type=float, default=None,
+                        help="Fraction of output/content tokens REMOVED, separately per role; 0 is an exact bypass.")
+    parser.add_argument("--token-merge-layers", default="all",
+                        help="all (default), double, single, or comma-separated zero-based IDs/ranges, "
+                             "e.g. double_0-4,single_5-19")
+    return parser
+
+
+def _layer_terms(layers):
+    if not isinstance(layers, str) or not layers.strip():
+        raise ValueError("--token-merge-layers must be all, double, single, or layer IDs/ranges")
+    terms = [term.strip() for term in layers.split(",")]
+    for term in terms:
+        if term in ("all", "double", "single"):
+            continue
+        match = re.fullmatch(r"(double|single)_(\d+)(?:-(\d+))?", term)
+        if match is None or (match[3] is not None and int(match[3]) < int(match[2])):
+            raise ValueError(f"Invalid token merging layer selector: {term!r}")
+    if "all" in terms and len(terms) != 1:
+        raise ValueError("Use all alone in --token-merge-layers")
+    return terms
+
+
+def validate_token_merge_options(algorithm=None, ratio=None, layers="all"):
+    terms = _layer_terms(layers)
+    if algorithm is None:
+        if ratio is not None or terms != ["all"]:
+            raise ValueError("Token merging options require --token-merge-algorithm")
+        return None
+    if algorithm not in ("tomesd", "toma"):
+        raise ValueError("Token merging algorithm must be tomesd or toma")
+    if ratio is None or isinstance(ratio, bool) or not math.isfinite(ratio) or not 0 <= ratio < 1:
+        raise ValueError("--token-merge-ratio must be finite and in [0, 1); it is the removed fraction")
+    if algorithm == "tomesd" and ratio > 0.75:
+        raise ValueError("Local ToMeSD keeps one anchor per 2x2 cell; its maximum ratio is 0.75")
+    return {"algorithm": algorithm, "ratio": float(ratio), "layers": ",".join(terms),
+            "scope": "mlp", "roles": ["output", "content"], "window_size": 4}
+
+
+def resolve_token_merge_layers(layers, double_count, single_count):
+    available = [f"{kind}_{i}" for kind, count in (("double", double_count), ("single", single_count))
+                 for i in range(count)]
+    selected = set()
+    for term in _layer_terms(layers):
+        if term == "all":
+            selected.update(available)
+        elif term in ("double", "single"):
+            selected.update(name for name in available if name.startswith(term + "_"))
+        else:
+            kind, indices = term.split("_", 1)
+            bounds = [int(value) for value in indices.split("-")]
+            count = double_count if kind == "double" else single_count
+            if bounds[-1] >= count:
+                raise ValueError(f"Token merging selector {term!r} exceeds this model's {count} {kind} layers")
+            selected.update(f"{kind}_{i}" for i in range(bounds[0], bounds[-1] + 1))
+    unknown = selected.difference(available)
+    if unknown:
+        raise ValueError(f"Token merging layers do not exist in this model: {sorted(unknown)}")
+    if not selected:
+        raise ValueError("Token merging selected no layers")
+    return [name for name in available if name in selected]

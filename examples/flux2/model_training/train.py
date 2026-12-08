@@ -7,6 +7,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 from image_sizes import (add_reference_size_arguments, reference_size_settings,
                          validate_height_width, ReferenceImageLoader)
+from token_merge_options import add_token_merge_arguments, validate_token_merge_options
 from diffsynth.core import UnifiedDataset
 from diffsynth.pipelines.flux2_image import Flux2ImagePipeline, ModelConfig
 from diffsynth.diffusion import *
@@ -41,11 +42,23 @@ class Flux2ImageTrainingModule(DiffusionTrainingModule):
         token_prune_temperature=1.0, token_prune_initial_keep_probability=0.95,
         token_prune_content_output_keep_ratio=None, token_prune_text_style_keep_ratio=None,
         token_prune_content_output_budget_weight=None, token_prune_text_style_budget_weight=None,
+        token_merge_algorithm=None, token_merge_ratio=None, token_merge_layers="all",
     ):
         super().__init__()
         pruning = layer_prune_scores is not None or target_params_b is not None
         token_pruning = any(r is not None for r in (token_prune_keep_ratio, token_prune_content_output_keep_ratio,
                                                     token_prune_text_style_keep_ratio))
+        merging = validate_token_merge_options(token_merge_algorithm, token_merge_ratio, token_merge_layers)
+        if merging is not None:
+            if pruning or token_pruning:
+                raise ValueError("Run token merging separately from token/layer pruning")
+            if style_kv_mode == "off" or task != "sft":
+                raise ValueError("Token merging requires text_style_kvcache isolated mode with raw-image sft")
+            if lora_base_model != "dit" or trainable_models:
+                raise ValueError("Token merging adaptation trains one DiT LoRA with a frozen backbone")
+            if preset_lora_path is not None or resume_from_checkpoint is not None or enable_lora_hot_loading:
+                raise ValueError("Token merging uses one LoRA initialized by --lora_checkpoint; "
+                                 "do not combine preset LoRA, resume_from_checkpoint or LoRA hot loading")
         group_options = dict(content_output_keep_ratio=token_prune_content_output_keep_ratio,
                              text_style_keep_ratio=token_prune_text_style_keep_ratio,
                              content_output_budget_weight=token_prune_content_output_budget_weight,
@@ -79,7 +92,7 @@ class Flux2ImageTrainingModule(DiffusionTrainingModule):
                 raise ValueError("Layer-pruned training uses one trainable LoRA initialized by --lora_checkpoint; "
                                  "do not combine it with preset_lora_path, resume_from_checkpoint or LoRA hot loading")
         if style_kv_mode is None:
-            style_kv_mode = "isolated" if pruning or token_pruning else "off"
+            style_kv_mode = "isolated" if pruning or token_pruning or merging is not None else "off"
         if style_kv_mode not in ("off", "isolated") or (style_kv_mode != "off" and task != "sft"):
             raise ValueError("Style KV training supports --style-kv-mode isolated with raw-image sft only")
         if style_kv_mode != "off" and "edit_image" not in (extra_inputs or "").split(","):
@@ -138,6 +151,8 @@ class Flux2ImageTrainingModule(DiffusionTrainingModule):
                 self.pipe, keep_ratio=token_prune_keep_ratio, budget_weight=token_prune_budget_weight,
                 temperature=token_prune_temperature, initial_keep_probability=token_prune_initial_keep_probability,
                 checkpoint=lora_checkpoint, trainable=True, **group_options)
+        from patch_token_merge import attach_token_merge
+        self.token_merge = attach_token_merge(self.pipe, token_merge_algorithm, token_merge_ratio, token_merge_layers)
 
         # Other configs
         self.use_gradient_checkpointing = use_gradient_checkpointing
@@ -165,6 +180,16 @@ class Flux2ImageTrainingModule(DiffusionTrainingModule):
             for key in ("mode", "importance_sha256", "target_parameters", "active_parameters"):
                 if previous.get(key) != report[key]:
                     raise ValueError(f"Existing {path} uses a different pruning setup; use a separate --output_path")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    def save_token_merge_report(self, output_path):
+        if self.token_merge is None:
+            return
+        path = Path(output_path) / "token_merge.json"
+        report = {**self.token_merge.config(), "style_kv_mode": "isolated"}
+        if path.exists() and json.loads(path.read_text(encoding="utf-8")) != report:
+            raise ValueError(f"Existing {path} uses a different merging setup; use a separate --output_path")
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
@@ -225,7 +250,8 @@ def flux2_parser():
     parser.add_argument("--tokenizer_path", type=str, default=None, help="Path to tokenizer.")
     parser.add_argument("--prompt_embedding_path", type=str, default=None, help="Fixed Klein-4B prompt cache; skip text encoder and tokenizer.")
     parser.add_argument("--style-kv-mode", "--style_kv_mode", choices=("off", "isolated"), default=None,
-                        help="Joint text/style isolation with gradients. Defaults to isolated when pruning, otherwise off.")
+                        help="Joint text/style isolation with gradients. Defaults to isolated when pruning/merging, otherwise off.")
+    add_token_merge_arguments(parser)
     parser.add_argument("--layer-prune-scores", "--layer_prune_scores", type=str, default=None,
                         help="Amber/TinyFusion importance .safetensors; skip low-scored blocks without changing layer IDs.")
     parser.add_argument("--target-params-b", "--target_params_b", type=float, default=None,
@@ -279,9 +305,10 @@ if __name__ == "__main__":
     args = parser.parse_args()
     token_pruning = any(r is not None for r in (args.token_prune_keep_ratio, args.token_prune_content_output_keep_ratio,
                                                args.token_prune_text_style_keep_ratio))
-    if token_pruning:
+    merging = validate_token_merge_options(args.token_merge_algorithm, args.token_merge_ratio, args.token_merge_layers)
+    if token_pruning or merging is not None:
         if args.remove_prefix_in_ckpt not in (None, "pipe.dit."):
-            raise ValueError("Token-pruned checkpoints use --remove_prefix_in_ckpt pipe.dit. for direct LoRA+router loading")
+            raise ValueError("Token pruning/merging checkpoints use --remove_prefix_in_ckpt pipe.dit. for direct LoRA loading")
         args.remove_prefix_in_ckpt = "pipe.dit."
     dataset = build_dataset(args)
 
@@ -308,6 +335,9 @@ if __name__ == "__main__":
         token_prune_text_style_keep_ratio=args.token_prune_text_style_keep_ratio,
         token_prune_content_output_budget_weight=args.token_prune_content_output_budget_weight,
         token_prune_text_style_budget_weight=args.token_prune_text_style_budget_weight,
+        token_merge_algorithm=args.token_merge_algorithm,
+        token_merge_ratio=args.token_merge_ratio,
+        token_merge_layers=args.token_merge_layers,
         trainable_models=args.trainable_models,
         lora_base_model=args.lora_base_model,
         lora_target_modules=args.lora_target_modules,
@@ -330,6 +360,10 @@ if __name__ == "__main__":
     )
     if accelerator.is_main_process:
         model.save_layer_prune_report(args.output_path)
+        model.save_token_merge_report(args.output_path)
+        if model.token_merge is not None:
+            print(f"MLP token merging: {args.token_merge_algorithm}, removed ratio {args.token_merge_ratio:g}, "
+                  f"{len(model.token_merge.selected_layers)} layers. Checkpoints retain the standard LoRA keys.", flush=True)
         if model.token_prune is not None:
             path = Path(args.output_path) / "token_prune.json"
             path.parent.mkdir(parents=True, exist_ok=True)
