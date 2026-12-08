@@ -1,11 +1,12 @@
 # Independent sizes, for example:
 # bash train.sh --height 768 --width 768 --content-height 1024 --content-width 1024 --style-height 512 --style-width 512
 # Omit the new reference flags to keep the previous preprocessing behavior.
-# MLP-only token merging, after validating training-free quality/speed:
+# ToMeSD attention/MLP merging, after validating training-free quality/speed:
 # bash train.sh --lora_checkpoint /path/to/style_lora.safetensors \
-#   --token-merge-algorithm tomesd --token-merge-ratio 0.25 \
-#   --output_path ./models/style_transfer/merge_tomesd025
-# Use toma for local matrix merging, or tomesd_mlerp for ToMeSD + MLERP.
+#   --token-merge-algorithm tomesd --token-merge-ratio-mlp 0.25 --token-merge-ratio-attn 0.25 \
+#   --output_path ./models/style_transfer/merge_tomesd_mlp025_attn025
+# Each ratio defaults to 0 (disabled); attention merging supports tomesd.
+# For MLP-only comparisons, toma and tomesd_mlerp remain available.
 # Default layers: all; select e.g.
 # --token-merge-layers double_0-4,single_5-19. Ratio means REMOVED tokens.
 # Static layer skipping (weights/IDs stay intact) + continuation of the SAME LoRA:

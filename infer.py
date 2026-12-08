@@ -64,7 +64,8 @@ def parser():
 
 def build_cases(args):
     reference_sizes = reference_size_settings(args)
-    merging = validate_token_merge_options(args.token_merge_algorithm, args.token_merge_ratio, args.token_merge_layers)
+    merging = validate_token_merge_options(args.token_merge_algorithm, args.token_merge_ratio_mlp,
+                                            args.token_merge_ratio_attn, args.token_merge_layers)
     style_kv_mode = args.style_kv_mode or ("cached" if args.layer_prune_scores or args.token_prune or merging else "off")
     settings = {key: getattr(args, key) for key in ("alpha", "seed", "steps", "cfg", "height", "width", "dtype", "device")}
     settings.update(model_path=str(args.model_path), lora_path=str(args.lora_path) if args.lora_path else None,
@@ -114,7 +115,8 @@ def save_outputs(output_dir, row, content, style, result, size):
 
 def main(argv=None):
     args = parser().parse_args(argv)
-    merging = validate_token_merge_options(args.token_merge_algorithm, args.token_merge_ratio, args.token_merge_layers)
+    merging = validate_token_merge_options(args.token_merge_algorithm, args.token_merge_ratio_mlp,
+                                            args.token_merge_ratio_attn, args.token_merge_layers)
     if (args.layer_prune_scores is None) != (args.target_params_b is None):
         raise ValueError("Use --layer-prune-scores and --target-params-b together")
     args.style_kv_mode = args.style_kv_mode or ("cached" if args.layer_prune_scores or args.token_prune or merging else "off")
@@ -219,11 +221,13 @@ def main(argv=None):
     merge_controller = None
     if merging is not None:
         from patch_token_merge import attach_token_merge
-        merge_controller = attach_token_merge(pipe, args.token_merge_algorithm, args.token_merge_ratio,
-                                              args.token_merge_layers)
+        merge_controller = attach_token_merge(pipe, args.token_merge_algorithm,
+                                              ratio_mlp=args.token_merge_ratio_mlp, ratio_attn=args.token_merge_ratio_attn,
+                                              layers=args.token_merge_layers)
         write_json(args.output_dir / "token_merge.json", merge_controller.config())
-        print(f"MLP token merging: {args.token_merge_algorithm}, removed ratio {args.token_merge_ratio:g}, "
-              f"{len(merge_controller.selected_layers)} layers; attention stays full length.", flush=True)
+        print(f"Token merging: {args.token_merge_algorithm}, removed ratios "
+              f"MLP={args.token_merge_ratio_mlp:g}, attention={args.token_merge_ratio_attn:g}, "
+              f"{len(merge_controller.selected_layers)} layers; text/style stay full length.", flush=True)
     if args.device.startswith("cuda"):
         torch.cuda.synchronize(args.device)
     load_seconds = time.perf_counter() - load_start

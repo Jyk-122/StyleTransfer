@@ -1,10 +1,11 @@
-"""Instance-local, MLP-only token merging for text_style_kvcache Klein.
+"""Instance-local attention/MLP token merging for text_style_kvcache Klein.
 
 Local ToMeSD: one deterministic anchor per 2x2 cell, cosine matching restricted
 to a 4x4 tile, then a per-role global removal budget. ToMeSD+MLERP uses the same
 routing with maximum-norm aggregation. Local ToMA: greedy facility location
 inside 4x4 tiles and matrix merge/unmerge (assignment scale 1000).
-None of these algorithms mixes output/content, changes attention/RoPE, or adds weights.
+Attention merging uses ToMeSD and each representative's original RoPE position.
+Output/content are matched separately; text/style are never merged. No new weights.
 References and deliberate adaptations are documented in README_PATCHES.md.
 """
 from __future__ import annotations
@@ -79,10 +80,14 @@ class IdentityPlan:
     def unmerge(self, x):
         return x
 
+    def representative_indices(self, device):
+        return torch.arange(self.input_count, device=device)
+
 
 class HardPlan:
-    def __init__(self, group, output_count, *, mlerp=False):
+    def __init__(self, group, output_count, *, mlerp=False, representatives=None):
         self.group = group  # [batch, original N] -> short-sequence index
+        self.representatives = representatives  # original destination/unmerged-source positions
         self.mlerp = mlerp
         self.input_count, self.output_count = group.shape[1], output_count
         self.mass = torch.zeros(group.shape[0], output_count, device=group.device, dtype=torch.float32)
@@ -111,6 +116,11 @@ class HardPlan:
 
     def unmerge(self, x):
         return x.gather(1, self.group[..., None].expand(-1, -1, x.shape[-1]))
+
+    def representative_indices(self, device):
+        if self.representatives is None or self.representatives.shape[0] != 1:
+            raise ValueError("Attention merging needs original representative positions and batch size 1")
+        return self.representatives[0].to(device)
 
 
 class MatrixPlan:
@@ -157,6 +167,30 @@ class PackedPlan:
     def unmerge(self, x):
         return torch.cat([plan.unmerge(segment) for segment, (_, plan) in zip(
             x.split([plan.output_count for _, plan in self.parts], dim=1), self.parts)], dim=1)
+
+    def representative_indices(self, device):
+        indices, offset = [], 0
+        for count, plan in self.parts:
+            indices.append(plan.representative_indices(device) + offset)
+            offset += count
+        return torch.cat(indices)
+
+
+def merged_rotary_emb(rope, plan, text_prefix=0):
+    """Gather ORIGINAL positions, never renumber short tokens or average cos/sin.
+
+    Double-stream plans contain images only; their full text prefix is retained.
+    Single-stream plans already contain the unmerged text prefix, if present.
+    Native Klein RoPE is shared across the batch; joint KV pipelines use B=1.
+    """
+    if rope is None or plan.input_count == plan.output_count:
+        return rope
+    if any(t.ndim != 2 or t.shape[0] != text_prefix + plan.input_count for t in rope):
+        raise ValueError("Attention merging RoPE does not match the original token layout")
+    indices = plan.representative_indices(rope[0].device) + text_prefix
+    if text_prefix:
+        indices = torch.cat([torch.arange(text_prefix, device=indices.device), indices])
+    return tuple(t.index_select(0, indices.to(t.device)) for t in rope)
 
 
 @dataclass(frozen=True)
@@ -232,7 +266,7 @@ def tomesd_plan(x, groups, remove_count, *, mlerp=False):
     kept = (positions + dropped * n).argsort(dim=1)[:, :n - remove_count]
     group = torch.zeros_like(positions).scatter(1, kept, positions[:, :n - remove_count])
     group.scatter_(1, src, group.gather(1, dst))
-    return HardPlan(group, n - remove_count, mlerp=mlerp)
+    return HardPlan(group, n - remove_count, mlerp=mlerp, representatives=kept)
 
 
 @torch.no_grad()
@@ -319,34 +353,43 @@ class TokenMerge:
         self.options, self.selected_layers = config, selected_layers
         self.geometry = {}
         self.last_counts = {}
+        self.last_attn_counts = {}
+        self.shared_single = config["ratio_attn"] > 0 and config["ratio_attn"] == config["ratio_mlp"]
 
     def config(self):
         config = {**self.options, "selected_layers": self.selected_layers,
                   "tomesd_anchor": "top_left_per_2x2", "toma_assignment_scale": 1000.0,
                   "pattern_reuse": False, "trainable_parameters": 0,
-                  "attention": "full", "text_style": "unmerged", "version": 1}
+                  "attention": "merged" if self.options["ratio_attn"] else "full",
+                  "attention_rope": "representative_original_position" if self.options["ratio_attn"] else "full",
+                  "single_stream_shared_plan": self.shared_single,
+                  "attention_proportional_weights": False, "text_style": "unmerged", "version": 2}
         if self.options["algorithm"] == "tomesd_mlerp":
             config.update(aggregation="mlerp_max_norm", mlerp_epsilon=MLERP_EPS, mlerp_near_zero="mean")
         return config
 
     def stats(self):
-        return {**self.config(), "last_forward_mlp_tokens": dict(self.last_counts)}
+        return {**self.config(), "last_forward_mlp_tokens": dict(self.last_counts),
+                "last_forward_attn_tokens": dict(self.last_attn_counts)}
 
-    def plan(self, x, layout, layer, with_text):
+    def plan(self, x, layout, layer, with_text, branch="mlp"):
+        ratio = self.options[f"ratio_{branch}"]
+        if not ratio:
+            return IdentityPlan(x.shape[1])
         parts, counts = [], {}
         offset = layout.text_tokens if with_text else 0
         if offset:
             parts.append((offset, IdentityPlan(offset)))
         for grid in layout.grids:
             segment = x[:, offset + grid.start:offset + grid.start + grid.count]
-            if grid.role == "style" or int(self.options["ratio"] * grid.count) == 0:
+            if grid.role == "style" or int(ratio * grid.count) == 0:
                 plan = IdentityPlan(grid.count)
             else:
-                key = (grid.height, grid.width, str(x.device))
+                key = (grid.height, grid.width, ratio, str(x.device))
                 if key not in self.geometry:
-                    self.geometry[key] = _tile_geometry(grid.height, grid.width, self.options["ratio"], x.device)
+                    self.geometry[key] = _tile_geometry(grid.height, grid.width, ratio, x.device)
                 hard_groups, capacity, matrix_groups = self.geometry[key]
-                remove = min(int(self.options["ratio"] * grid.count), capacity)
+                remove = min(int(ratio * grid.count), capacity)
                 if self.options["algorithm"] in ("tomesd", "tomesd_mlerp"):
                     plan = (tomesd_plan(segment, hard_groups, remove,
                                         mlerp=self.options["algorithm"] == "tomesd_mlerp")
@@ -358,9 +401,9 @@ class TokenMerge:
                                  "removed_ratio": 1 - plan.output_count / grid.count}
         plan = PackedPlan(parts)
         if plan.input_count != x.shape[1]:
-            raise ValueError("Token merging layout does not match the MLP input")
-        self.last_counts[layer] = counts
-        return plan
+            raise ValueError(f"Token merging layout does not match the {branch} input")
+        (self.last_counts if branch == "mlp" else self.last_attn_counts)[layer] = counts
+        return plan if plan.output_count < plan.input_count else IdentityPlan(plan.input_count)
 
 
 def _dit_forward(self, hidden_states, encoder_hidden_states=None, timestep=None, img_ids=None,
@@ -368,8 +411,11 @@ def _dit_forward(self, hidden_states, encoder_hidden_states=None, timestep=None,
                  use_gradient_checkpointing=False, use_gradient_checkpointing_offload=False):
     controller = self.token_merge
     controller.last_counts = {}
+    controller.last_attn_counts = {}
     kwargs = dict(joint_attention_kwargs or {})
-    if controller.options["ratio"] and kwargs.get("style_kv_capture") is None:
+    if kwargs.get("style_kv_capture") is None:
+        if controller.options["ratio_attn"] and hidden_states.shape[0] != 1:
+            raise ValueError("Attention token merging currently supports batch size 1, as does text_style_kvcache")
         layout = _read_layout(img_ids, encoder_hidden_states.shape[1])
         kwargs["token_merge_layout"] = layout
     return self._token_merge_original_forward(
@@ -386,6 +432,25 @@ def _ff_forward(self, x, token_merge_layout=None):
     if plan.input_count == plan.output_count:
         return self._token_merge_original_forward(x)
     return plan.unmerge(self._token_merge_original_forward(plan.merge(x)))
+
+
+def _double_attention_forward(self, hidden_states, encoder_hidden_states=None, attention_mask=None,
+                              image_rotary_emb=None, kv_cache=None, token_merge_layout=None, **kwargs):
+    if token_merge_layout is None:
+        return self._token_merge_original_forward(
+            hidden_states, encoder_hidden_states=encoder_hidden_states, attention_mask=attention_mask,
+            image_rotary_emb=image_rotary_emb, kv_cache=kv_cache, **kwargs)
+    plan = self._token_merge_controller.plan(
+        hidden_states, token_merge_layout, self._token_merge_layer, with_text=False, branch="attn")
+    text_prefix = encoder_hidden_states.shape[1] if encoder_hidden_states is not None else 0
+    rope = merged_rotary_emb(image_rotary_emb, plan, text_prefix)
+    result = self._token_merge_original_forward(
+        plan.merge(hidden_states), encoder_hidden_states=encoder_hidden_states, attention_mask=attention_mask,
+        image_rotary_emb=rope, kv_cache=kv_cache, **kwargs)
+    if encoder_hidden_states is not None:
+        image, text = result
+        return plan.unmerge(image), text
+    return plan.unmerge(result)
 
 
 def _double_forward(self, hidden_states, encoder_hidden_states, temb_mod_params_img,
@@ -424,6 +489,23 @@ def _single_plan(self, x, layout):
     return self._token_merge_controller.plan(x, layout, self._token_merge_layer, with_text=True)
 
 
+def _single_attn_plan(self, x, layout):
+    return self._token_merge_controller.plan(x, layout, self._token_merge_layer, with_text=True, branch="attn")
+
+
+def _single_shared_prepare(self, x, layout, rope):
+    # Both branches see the same modulated input. Equal ratios therefore permit
+    # one route and the ORIGINAL fused GEMMs, with no approximation beyond ToMeSD.
+    plan = self._token_merge_attn_plan(x, layout)
+    controller = self._token_merge_controller
+    controller.last_counts[self._token_merge_layer] = dict(controller.last_attn_counts[self._token_merge_layer])
+    return plan.merge(x), merged_rotary_emb(rope, plan), plan
+
+
+def _single_shared_unmerge(self, x, plan):
+    return plan.unmerge(x)
+
+
 def _single_mlp(self, x, plan):
     x = plan.merge(x)
     x = sliced_linear(self.to_qkv_mlp_proj, x, rows=slice(3 * self.inner_dim, None))
@@ -440,13 +522,21 @@ def _single_forward(self, hidden_states, attention_mask=None, image_rotary_emb=N
             hidden_states, attention_mask=attention_mask, image_rotary_emb=image_rotary_emb,
             kv_cache=kv_cache, style_tokens=style_tokens, text_tokens=text_tokens,
             style_kv_capture=style_kv_capture, **kwargs)
-    plan = self._token_merge_plan(hidden_states, token_merge_layout)
-    if plan.input_count == plan.output_count:
+    if self._token_merge_controller.shared_single:
+        short, rope, plan = self._token_merge_shared_prepare(hidden_states, token_merge_layout, image_rotary_emb)
+        output = self._token_merge_original_forward(
+            short, attention_mask=attention_mask, image_rotary_emb=rope, kv_cache=kv_cache,
+            style_tokens=style_tokens, text_tokens=text_tokens, style_kv_capture=style_kv_capture, **kwargs)
+        return self._token_merge_shared_unmerge(output, plan)
+    mlp_plan = self._token_merge_plan(hidden_states, token_merge_layout)
+    attn_plan = self._token_merge_attn_plan(hidden_states, token_merge_layout)
+    if mlp_plan.input_count == mlp_plan.output_count and attn_plan.input_count == attn_plan.output_count:
         return self._token_merge_original_forward(
             hidden_states, attention_mask=attention_mask, image_rotary_emb=image_rotary_emb,
             kv_cache=kv_cache, style_tokens=style_tokens, text_tokens=text_tokens,
             style_kv_capture=style_kv_capture, **kwargs)
-    q, k, v = self._token_merge_qkv(hidden_states).chunk(3, dim=-1)
+    image_rotary_emb = merged_rotary_emb(image_rotary_emb, attn_plan)
+    q, k, v = self._token_merge_qkv(attn_plan.merge(hidden_states)).chunk(3, dim=-1)
     q = self.norm_q(q.unflatten(-1, (self.heads, -1)))
     k = self.norm_k(k.unflatten(-1, (self.heads, -1)))
     v = v.unflatten(-1, (self.heads, -1))
@@ -463,17 +553,18 @@ def _single_forward(self, hidden_states, attention_mask=None, image_rotary_emb=N
         q, k = q.to(v.dtype), k.to(v.dtype)
         output = attention_forward(q, k, v, q_pattern="b s n d", k_pattern="b s n d",
                                    v_pattern="b s n d", out_pattern="b s n d").flatten(2, 3).to(q.dtype)
-    return self._token_merge_attention_output(output) + self._token_merge_mlp(hidden_states, plan)
+    return attn_plan.unmerge(self._token_merge_attention_output(output)) + self._token_merge_mlp(hidden_states, mlp_plan)
 
 
-def attach_token_merge(model, algorithm=None, ratio=None, layers="all"):
+def attach_token_merge(model, algorithm="tomesd", ratio_mlp=0.0, ratio_attn=0.0, layers="all"):
     """Attach after KV isolation and LoRA loading, before optimizer/profiling.
 
     model can be a pipeline or its DiT. Default covers all double/single blocks.
-    Ratio zero uses the original fused forward exactly. Compare algorithms using
+    Two zero ratios attach nothing. Each zero ratio disables its own branch.
+    Equal nonzero ratios share the single-stream route and fused GEMMs. Compare using
     fresh model instances; geometry/route state is not part of the checkpoint.
     """
-    config = validate_token_merge_options(algorithm, ratio, layers)
+    config = validate_token_merge_options(algorithm, ratio_mlp, ratio_attn, layers)
     if config is None:
         return None
     dit = getattr(model, "dit", model)
@@ -492,11 +583,17 @@ def attach_token_merge(model, algorithm=None, ratio=None, layers="all"):
     for i, block in enumerate(dit.transformer_blocks):
         if f"double_{i}" not in selected:
             continue
-        block._token_merge_original_forward = block.forward
-        block.forward = MethodType(_double_forward, block)
-        block.ff._token_merge_original_forward = block.ff.forward
-        block.ff._token_merge_controller, block.ff._token_merge_layer = controller, f"double_{i}"
-        block.ff.forward = MethodType(_ff_forward, block.ff)
+        if ratio_mlp:
+            block._token_merge_original_forward = block.forward
+            block.forward = MethodType(_double_forward, block)
+            block.ff._token_merge_original_forward = block.ff.forward
+            block.ff._token_merge_controller, block.ff._token_merge_layer = controller, f"double_{i}"
+            block.ff.forward = MethodType(_ff_forward, block.ff)
+        if ratio_attn:
+            attn = block.attn
+            attn._token_merge_original_forward = attn.forward
+            attn._token_merge_controller, attn._token_merge_layer = controller, f"double_{i}"
+            attn.forward = MethodType(_double_attention_forward, attn)
     for i, block in enumerate(dit.single_transformer_blocks):
         if f"single_{i}" not in selected:
             continue
@@ -506,6 +603,9 @@ def attach_token_merge(model, algorithm=None, ratio=None, layers="all"):
         attn._token_merge_qkv = MethodType(_single_qkv, attn)
         attn._token_merge_attention_output = MethodType(_single_attention_output, attn)
         attn._token_merge_plan = MethodType(_single_plan, attn)
+        attn._token_merge_attn_plan = MethodType(_single_attn_plan, attn)
+        attn._token_merge_shared_prepare = MethodType(_single_shared_prepare, attn)
+        attn._token_merge_shared_unmerge = MethodType(_single_shared_unmerge, attn)
         attn._token_merge_mlp = MethodType(_single_mlp, attn)
         attn.forward = MethodType(_single_forward, attn)
     dit._token_merge_original_forward = dit.forward

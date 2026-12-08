@@ -9,11 +9,14 @@ TOKEN_MERGE_ALGORITHMS = ("tomesd", "toma", "tomesd_mlerp")
 
 
 def add_token_merge_arguments(parser):
-    parser.add_argument("--token-merge-algorithm", choices=TOKEN_MERGE_ALGORITHMS, default=None,
-                        help="Enable MLP-only local token merging; tomesd_mlerp uses ToMeSD routing with "
-                             "maximum-norm aggregation. Attention and text/style stay full length.")
-    parser.add_argument("--token-merge-ratio", type=float, default=None,
-                        help="Fraction of output/content tokens REMOVED, separately per role; 0 is an exact bypass.")
+    parser.add_argument("--token-merge-algorithm", choices=TOKEN_MERGE_ALGORITHMS, default="tomesd",
+                        help="Local merging algorithm (default: tomesd). Attention merging supports tomesd; "
+                             "toma and tomesd_mlerp remain available for MLP-only experiments.")
+    parser.add_argument("--token-merge-ratio-mlp", type=float, default=0.0,
+                        help="Fraction of output/content tokens REMOVED before MLP; 0 disables MLP merging.")
+    parser.add_argument("--token-merge-ratio-attn", type=float, default=0.0,
+                        help="Fraction of output/content tokens REMOVED before Q/K/V projection; "
+                             "0 disables attention merging. Text/style are never merged.")
     parser.add_argument("--token-merge-layers", default="all",
                         help="all (default), double, single, or comma-separated zero-based IDs/ranges, "
                              "e.g. double_0-4,single_5-19")
@@ -35,20 +38,24 @@ def _layer_terms(layers):
     return terms
 
 
-def validate_token_merge_options(algorithm=None, ratio=None, layers="all"):
+def validate_token_merge_options(algorithm="tomesd", ratio_mlp=0.0, ratio_attn=0.0, layers="all"):
     terms = _layer_terms(layers)
-    if algorithm is None:
-        if ratio is not None or terms != ["all"]:
-            raise ValueError("Token merging options require --token-merge-algorithm")
-        return None
+    algorithm = algorithm or "tomesd"
     if algorithm not in TOKEN_MERGE_ALGORITHMS:
         raise ValueError(f"Token merging algorithm must be one of {', '.join(TOKEN_MERGE_ALGORITHMS)}")
-    if ratio is None or isinstance(ratio, bool) or not math.isfinite(ratio) or not 0 <= ratio < 1:
-        raise ValueError("--token-merge-ratio must be finite and in [0, 1); it is the removed fraction")
-    if algorithm in ("tomesd", "tomesd_mlerp") and ratio > 0.75:
-        raise ValueError("Local ToMeSD keeps one anchor per 2x2 cell; its maximum ratio is 0.75")
-    return {"algorithm": algorithm, "ratio": float(ratio), "layers": ",".join(terms),
-            "scope": "mlp", "roles": ["output", "content"], "window_size": 4}
+    for branch, ratio in (("mlp", ratio_mlp), ("attn", ratio_attn)):
+        if (not isinstance(ratio, (int, float)) or isinstance(ratio, bool)
+                or not math.isfinite(ratio) or not 0 <= ratio < 1):
+            raise ValueError(f"--token-merge-ratio-{branch} must be finite and in [0, 1); it is the removed fraction")
+        if algorithm in ("tomesd", "tomesd_mlerp") and ratio > 0.75:
+            raise ValueError("Local ToMeSD keeps one anchor per 2x2 cell; its maximum ratio is 0.75")
+    if ratio_attn and algorithm != "tomesd":
+        raise ValueError("Attention token merging currently requires --token-merge-algorithm tomesd")
+    if not ratio_mlp and not ratio_attn:
+        return None
+    return {"algorithm": algorithm, "ratio_mlp": float(ratio_mlp), "ratio_attn": float(ratio_attn),
+            "layers": ",".join(terms), "scope": "attn_mlp" if ratio_attn and ratio_mlp else "attn" if ratio_attn else "mlp",
+            "roles": ["output", "content"], "window_size": 4}
 
 
 def resolve_token_merge_layers(layers, double_count, single_count):
