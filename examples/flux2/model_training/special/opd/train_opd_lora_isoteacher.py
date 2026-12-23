@@ -22,7 +22,7 @@ from examples.flux2.model_training.train import (
 )
 from fixed_prompt import without_text_encoder_configs
 from image_sizes import reference_size_settings
-from patch_style_kv_cache import attach_style_kv_cache
+from patch_style_kv_cache import JointConditionLayoutUnit, attach_style_kv_cache
 from training_logging import TrainingModelLogger, launch_training_task_with_logging
 
 
@@ -104,7 +104,8 @@ class OPDTrainingModule(Flux2ImageTrainingModule):
         if "edit_image" not in (kwargs.get("extra_inputs") or "").split(","):
             raise ValueError("Use --extra_inputs edit_image with [content, style] references")
         kwargs["lora_base_model"] = "dit"
-        kwargs["style_kv_mode"] = kwargs.get("style_kv_mode") or "isolated"
+        if kwargs.get("kv_mode") != "on":
+            kwargs["style_kv_mode"] = kwargs.get("style_kv_mode") or "isolated"
         self.teacher_schedule = parse_schedule(teacher_sigmas, teacher_timesteps, "teacher")
         self.student_schedule = parse_schedule(student_sigmas, student_timesteps, "student")
         if teacher_steps < 1 or student_steps < 1:
@@ -169,7 +170,8 @@ class OPDTrainingModule(Flux2ImageTrainingModule):
             attach_style_kv_cache(self.teacher_pipe, teacher_style_kv_mode)
         # Only the layout unit is needed on already encoded inputs. Keep it
         # independent even when the student's attention layout is identical.
-        self.teacher_layout_unit = self.teacher_pipe.units[-1] if teacher_style_kv_mode != "off" else None
+        self.teacher_layout_unit = next(
+            (u for u in self.teacher_pipe.units if isinstance(u, JointConditionLayoutUnit)), None)
         self.teacher_pipe.units = []
         self.teacher_pipe.scheduler.training = self.pipe.scheduler.training = False
         self._reported_schedules = set()
@@ -286,7 +288,7 @@ class OPDTrainingModule(Flux2ImageTrainingModule):
             teacher_lora_alpha=self.teacher_lora_alpha, teacher_style_kv_mode=self.teacher_style_kv_mode,
             teacher_token_merging=False, teacher_steps=self.teacher_steps, teacher_cfg=self.teacher_cfg,
             teacher_schedule=schedule(self.teacher_schedule), student_steps=self.student_steps,
-            student_cfg=self.student_cfg, student_schedule=schedule(self.student_schedule),
+            student_cfg=self.student_cfg, student_schedule=schedule(self.student_schedule), student_kv_mode=self.kv_mode,
             student_lora_path=self.student_lora_path, student_lora_alpha=self.student_lora_alpha,
             num_distill_steps=self.num_distill_steps, min_distill_idx=self.min_distill_idx,
             automatic_schedule="FLUX.2, dynamic_shift_len=(height//16)*(width//16)",
@@ -304,7 +306,7 @@ def opd_parser():
     lora_targets = ("to_q,to_k,to_v,to_out.0,add_q_proj,add_k_proj,add_v_proj,to_add_out,"
                     "linear_in,linear_out,to_qkv_mlp_proj," +
                     ",".join(f"single_transformer_blocks.{i}.attn.to_out" for i in range(20)))
-    parser.set_defaults(style_kv_mode="isolated", lora_base_model="dit", data_file_keys="image,edit_image",
+    parser.set_defaults(lora_base_model="dit", data_file_keys="image,edit_image",
                         extra_inputs="edit_image", learning_rate=1e-5, lora_target_modules=lora_targets)
     parser.add_argument("--opd_teacher_lora_path", required=True)
     parser.add_argument("--opd_teacher_lora_alpha", type=float, default=1.0)
@@ -329,6 +331,8 @@ def opd_parser():
 
 def main(argv=None):
     args = opd_parser().parse_args(argv)
+    if args.style_kv_mode is None:
+        args.style_kv_mode = "off" if args.kv_mode == "on" else "isolated"
     if args.enable_model_cpu_offload or args.enable_optimizer_cpu_offload:
         raise ValueError("This independent-teacher entry does not support the single-pipe CPU offload runner")
     if args.dataset_metadata_path is None:

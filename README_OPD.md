@@ -5,6 +5,7 @@
 - 学生 `self.pipe`：基模 + 一份可训练 LoRA，可启用现有 KV isolation、attention/MLP token merging。
 - 教师 `self.teacher_pipe`：重新加载基模，融合已验证的风格 LoRA，冻结并保持 eval；所有教师预测在 `no_grad` 下执行。教师不挂 token merging，也不切换学生的 adapter。
 - 默认教师、学生都使用 `text_style_kvcache` 的 `isolated` 模式、CFG 1。训练重算条件分支，学生保留梯度；推理时用 `cached` 模式复用条件 K/V。
+- [固定条件时间步的学生](#fixed-kv-opd) 训练和推理都用 `--kv-mode on`。教师仍使用原有的 `isolated` 模式。
 - 教师可以用 `--opd_teacher_style_kv_mode off` 做原始全注意力诊断。教师 KV 模式独立于学生。
 - 文本 embedding 和两张参考图的 VAE latent 只计算一次，作为冻结的条件输入复用。两边的 DiT、scheduler、KV controller 独立。教师不保留第二份文本编码器/VAE。
 
@@ -51,6 +52,38 @@ DIFFSYNTH_SKIP_DOWNLOAD=true accelerate launch \
 不使用固定 prompt cache 时，在学生模型列表中加入 `text_encoder/*.safetensors` 并指定 `--tokenizer_path`。教师复用学生编码后的条件，因此教师模型覆盖选项仅适用于与学生共享文本/latent 接口的 FLUX.2 DiT；不能用来跨架构切换到 Qwen-Image。
 
 不指定教师模型路径时，默认沿用学生的基模路径。指定只有 transformer 的教师配置可以避免初始化时重复加载 VAE。
+
+<a id="fixed-kv-opd"></a>
+
+## 两步学生使用固定条件时间步
+
+沿用上面的路径变量。下面的教师保持 4 步和原有 text + style 隔离。学生使用 2 步，text、style、content 固定为 `t=0`，content 不读取 output。学生 rollout 和带梯度的前向都会重算条件。学生只传 `--kv-mode on`，省略 `--style-kv-mode` 和 token merging 参数。
+
+```bash
+DIFFSYNTH_SKIP_DOWNLOAD=true accelerate launch \
+  examples/flux2/model_training/special/opd/train_opd_lora_isoteacher.py \
+  --dataset_base_path "$DATASET_PATH" --dataset_metadata_path "$METADATA_PATH" \
+  --data_file_keys image,edit_image --extra_inputs edit_image \
+  --height 768 --width 768 --content-max-pixels 1048576 --style-max-pixels 262144 \
+  --model_id_with_origin_paths "$MODEL_PATH:transformer/*.safetensors,$MODEL_PATH:vae/diffusion_pytorch_model.safetensors" \
+  --prompt_embedding_path "$PROMPT_CACHE" \
+  --opd_teacher_model_id_with_origin_paths "$MODEL_PATH:transformer/*.safetensors" \
+  --opd_teacher_lora_path "$TEACHER_LORA" --opd_teacher_lora_alpha 0.5 \
+  --opd_teacher_style_kv_mode isolated --opd_teacher_steps 4 --opd_student_steps 2 \
+  --opd_teacher_cfg 1 --opd_student_cfg 1 --opd_num_distill_steps 1 \
+  --kv-mode on --lora_rank 32 --use_gradient_checkpointing \
+  --learning_rate 1e-5 --num_epochs 1 --save_steps 500 \
+  --output_path ./models/style_transfer/opd_kv_fixed_4to2
+
+python infer.py --model-path "$MODEL_PATH" --prompt-embedding-path "$PROMPT_CACHE" \
+  --references-dir /path/to/examples --content-count 4 --style-count 4 \
+  --height 768 --width 768 --content-max-pixels 1048576 --style-max-pixels 262144 \
+  --lora-path ./models/style_transfer/opd_kv_fixed_4to2/step-500.safetensors --alpha 1 \
+  --kv-mode on --steps 2 --cfg 1 --seed 0 --warmup-runs 1 \
+  --output-dir ./datasets/outputs/opd_kv_fixed_2step
+```
+
+若学生已完成新模式 SFT，可用 `--lora_checkpoint` 指定该权重初始化学生。教师路径和加载强度保持独立。`opd.json` 的 `student_kv_mode` 记录新开关，缓存统计见 [README_KVCACHE.md](README_KVCACHE.md#fixed-kv)。
 
 ## LoRA 初始化、保存和续训
 

@@ -11,6 +11,10 @@
 
 [切换到中文版](./README_zh.md)
 
+**FLUX.2-klein-4B 风格迁移**　[固定条件 KV 的 LoRA 训练、两步推理和原方案对照](README_KVCACHE.md#fixed-kv) · [独立教师 OPD 训练](README_OPD.md#fixed-kv-opd)
+
+训练和推理均可用 `--kv-mode on` 开启新策略。第 0 步提取 content 的 K/V，第 1 步只计算 output。原有 `--style-kv-mode isolated` 和 `--style-kv-mode cached` 用法不变。
+
 ## Introduction
 
 Welcome to the magical world of Diffusion models! DiffSynth-Studio is an open-source Diffusion model engine developed and maintained by the [ModelScope Community](https://www.modelscope.cn/) team. We hope to foster technological innovation through framework construction, aggregate the power of the open-source community, and explore the rich capabilities of generative model technology!

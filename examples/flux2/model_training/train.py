@@ -43,13 +43,22 @@ class Flux2ImageTrainingModule(DiffusionTrainingModule):
         token_prune_content_output_keep_ratio=None, token_prune_text_style_keep_ratio=None,
         token_prune_content_output_budget_weight=None, token_prune_text_style_budget_weight=None,
         token_merge_algorithm="tomesd", token_merge_ratio_mlp=0.0, token_merge_ratio_attn=0.0, token_merge_layers="all",
+        kv_mode="off",
     ):
         super().__init__()
+        self.kv_mode = kv_mode
         pruning = layer_prune_scores is not None or target_params_b is not None
         token_pruning = any(r is not None for r in (token_prune_keep_ratio, token_prune_content_output_keep_ratio,
                                                     token_prune_text_style_keep_ratio))
         merging = validate_token_merge_options(token_merge_algorithm, token_merge_ratio_mlp,
                                                token_merge_ratio_attn, token_merge_layers)
+        if kv_mode not in ("off", "on"):
+            raise ValueError("--kv-mode must be off or on")
+        if kv_mode == "on":
+            if style_kv_mode not in (None, "off") or pruning or token_pruning or merging is not None:
+                raise ValueError("Run --kv-mode on separately from --style-kv-mode, pruning and token merging")
+            if task != "sft" or "edit_image" not in (extra_inputs or "").split(","):
+                raise ValueError("--kv-mode on requires raw-image sft with --extra_inputs edit_image [content, style]")
         if merging is not None:
             if pruning or token_pruning:
                 raise ValueError("Run token merging separately from token/layer pruning")
@@ -141,7 +150,10 @@ class Flux2ImageTrainingModule(DiffusionTrainingModule):
                   f"{self.layer_prune.original_parameters:,} loaded base parameters; "
                   f"{len(self.layer_prune.kept_layers)} active layers, "
                   f"{self.layer_prune.active_lora_parameters:,} trainable LoRA parameters")
-        if style_kv_mode != "off":
+        if kv_mode == "on":
+            from patch_kvcache import attach_kvcache
+            attach_kvcache(self.pipe, training=True)
+        elif style_kv_mode != "off":
             from patch_style_kv_cache import attach_style_kv_cache
             attach_style_kv_cache(self.pipe, style_kv_mode)
         self.token_prune = None
@@ -253,6 +265,8 @@ def flux2_parser():
     parser.add_argument("--prompt_embedding_path", type=str, default=None, help="Fixed Klein-4B prompt cache; skip text encoder and tokenizer.")
     parser.add_argument("--style-kv-mode", "--style_kv_mode", choices=("off", "isolated"), default=None,
                         help="Joint text/style isolation with gradients. Defaults to isolated when pruning/merging, otherwise off.")
+    parser.add_argument("--kv-mode", "--kv_mode", choices=("off", "on"), default="off",
+                        help="Train fixed-timestep text/style/content conditioning with gradients (CFG 1).")
     add_token_merge_arguments(parser)
     parser.add_argument("--layer-prune-scores", "--layer_prune_scores", type=str, default=None,
                         help="Amber/TinyFusion importance .safetensors; skip low-scored blocks without changing layer IDs.")
@@ -328,6 +342,7 @@ if __name__ == "__main__":
         prompt_embedding_path=args.prompt_embedding_path,
         reference_sizes=reference_size_settings(args),
         style_kv_mode=args.style_kv_mode,
+        kv_mode=args.kv_mode,
         layer_prune_scores=args.layer_prune_scores,
         target_params_b=args.target_params_b,
         token_prune_keep_ratio=args.token_prune_keep_ratio,

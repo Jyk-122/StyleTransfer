@@ -43,6 +43,8 @@ def parser():
                    help="Time VAE, DiT phases and attention/MLP/fused projections, decode and total; estimate style VAE cache savings")
     p.add_argument("--style-kv-mode", choices=("off", "isolated", "cached"), default=None,
                    help="Joint text/style attention (CFG 1); default: cached with pruning/merging, off otherwise")
+    p.add_argument("--kv-mode", "--kv_mode", choices=("off", "on"), default="off",
+                   help="Reuse fixed-timestep text/style KV and cache content from step 0 (CFG 1)")
     p.add_argument("--layer-prune-scores", type=Path,
                    help="Skip low-scored blocks using Amber/TinyFusion importance .safetensors; preserve layer IDs")
     p.add_argument("--target-params-b", type=float,
@@ -71,7 +73,8 @@ def build_cases(args):
     settings.update(model_path=str(args.model_path), lora_path=str(args.lora_path) if args.lora_path else None,
                     alpha=args.alpha if args.lora_path else 0.0, output_format="raw_png",
                     profile_components=args.profile_components,
-                    style_kv_mode=style_kv_mode,
+                    kv_mode=args.kv_mode, style_kv_mode=style_kv_mode,
+                    kv_scope="text_style_content" if args.kv_mode == "on" else None,
                     style_kv_scope="text_style" if style_kv_mode != "off" else None,
                     token_prune=args.token_prune,
                     token_merge=merging,
@@ -119,6 +122,9 @@ def main(argv=None):
                                             args.token_merge_ratio_attn, args.token_merge_layers)
     if (args.layer_prune_scores is None) != (args.target_params_b is None):
         raise ValueError("Use --layer-prune-scores and --target-params-b together")
+    if args.kv_mode == "on" and (args.style_kv_mode not in (None, "off") or args.layer_prune_scores
+                                 or args.token_prune or merging is not None):
+        raise ValueError("Run --kv-mode on separately from --style-kv-mode, pruning and token merging")
     args.style_kv_mode = args.style_kv_mode or ("cached" if args.layer_prune_scores or args.token_prune or merging else "off")
     if merging is not None:
         if args.style_kv_mode == "off" or args.token_prune or args.layer_prune_scores is not None:
@@ -147,8 +153,8 @@ def main(argv=None):
             raise ValueError("Cache mode requires CFG 1 and a prompt matching the cache")
     if args.prompt is None:
         args.prompt = cache["prompt"] if cache is not None else PROMPT
-    if args.style_kv_mode != "off" and args.cfg != 1:
-        raise ValueError("Style KV modes require CFG 1")
+    if (args.style_kv_mode != "off" or args.kv_mode == "on") and args.cfg != 1:
+        raise ValueError("KV modes require CFG 1")
     if (args.content_count < 1 or args.style_count < 1 or args.steps < 1
             or args.warmup_runs < 0
             or not math.isfinite(args.alpha) or not math.isfinite(args.cfg) or not args.prompt.strip()
@@ -172,6 +178,8 @@ def main(argv=None):
                      "model_identity": local_model_identity(args.model_path), "runtime": runtime_versions(),
                      "implementation": {name: sha256_file(root / name) for name in (
                          "infer.py", "eval/generate.py", "eval/common.py", "diffsynth/pipelines/flux2_image.py", "diffsynth/models/flux2_dit.py", "fixed_prompt.py", "image_sizes.py", "inference_profile.py", "patch_style_kv_cache.py", "patch_layer_prune.py", "patch_token_prune.py", "patch_token_merge.py", "token_merge_options.py")}}
+    if args.kv_mode == "on":
+        specification["implementation"]["patch_kvcache.py"] = sha256_file(root / "patch_kvcache.py")
     identity = fingerprint(specification)
     config_path = args.output_dir / "infer_config.json"
     if config_path.exists():
@@ -195,7 +203,7 @@ def main(argv=None):
     if not pending:
         print("All predictions and previews already exist; prediction hashes verified.")
         return 0
-    if args.style_kv_mode == "cached":
+    if args.style_kv_mode == "cached" or args.kv_mode == "on":
         # Keep one (prompt, style) pair's banks resident; reuse across contents.
         pending.sort(key=lambda row: row["style"])
     import torch
@@ -210,10 +218,14 @@ def main(argv=None):
               f"{prune_report.original_parameters / 1e9:.4f} B loaded "
               f"(budget {args.target_params_b:g} B); active {len(prune_report.kept_layers)} / "
               f"{len(prune_report.layer_scores)} layers.", flush=True)
-    style_controller = None
-    if args.style_kv_mode != "off":
+    kv_controller = None
+    kv_field = "kv_cache" if args.kv_mode == "on" else "style_kv_cache"
+    if args.kv_mode == "on":
+        from patch_kvcache import attach_kvcache
+        kv_controller = attach_kvcache(pipe)
+    elif args.style_kv_mode != "off":
         from patch_style_kv_cache import attach_style_kv_cache
-        style_controller = attach_style_kv_cache(pipe, args.style_kv_mode)
+        kv_controller = attach_style_kv_cache(pipe, args.style_kv_mode)
     token_controller = None
     if args.token_prune:
         token_controller = attach_token_prune(pipe, checkpoint=args.lora_path, trainable=False)
@@ -243,14 +255,14 @@ def main(argv=None):
         generate(images[row["content"]], images[row["style"]])
     times = []
     component_samples = []
-    style_kv_samples = []
+    kv_samples = []
     if args.profile_components:
         from inference_profile import profile_inference, summarize_profiles, print_profile_summary
     for index, row in enumerate(pending):
         try:
             content, style = images[row["content"]], images[row["style"]]
             components = None
-            kv_before = style_controller.stats() if style_controller is not None else None
+            kv_before = kv_controller.stats() if kv_controller is not None else None
             if args.profile_components:
                 result, components = profile_inference(pipe, lambda: generate(content, style), args.device)
                 elapsed = components["seconds"]["total"]
@@ -269,12 +281,13 @@ def main(argv=None):
             if components is not None:
                 state[row["id"]]["components"] = components
                 component_samples.append({"id": row["id"], **components})
-            if style_controller is not None:
-                kv_stats = style_controller.stats()
-                for key in ("hits", "misses"):
-                    kv_stats[key] -= kv_before[key]
-                state[row["id"]]["style_kv_cache"] = kv_stats
-                style_kv_samples.append({"id": row["id"], "pipeline_seconds": elapsed, **kv_stats})
+            if kv_controller is not None:
+                kv_stats = kv_controller.stats()
+                for key in ("hits", "misses", "content_builds", "content_hits"):
+                    if key in kv_stats:
+                        kv_stats[key] -= kv_before[key]
+                state[row["id"]][kv_field] = kv_stats
+                kv_samples.append({"id": row["id"], "pipeline_seconds": elapsed, **kv_stats})
             if token_controller is not None:
                 state[row["id"]]["token_prune"] = token_controller.stats()
             if merge_controller is not None:
@@ -289,13 +302,13 @@ def main(argv=None):
     component_report = summarize_profiles(component_samples) if args.profile_components else None
     if component_report is not None:
         print_profile_summary(component_report)
-    warm_kv_times = [sample["pipeline_seconds"] for sample in style_kv_samples
+    warm_kv_times = [sample["pipeline_seconds"] for sample in kv_samples
                      if sample["misses"] == 0 and sample["hits"] == args.steps]
-    cold_kv_pairs = sum(sample["misses"] > 0 for sample in style_kv_samples)
-    if args.style_kv_mode == "cached":
+    cold_kv_pairs = sum(sample["misses"] > 0 for sample in kv_samples)
+    if args.style_kv_mode == "cached" or args.kv_mode == "on":
         print(f"Text+style KV cache: {cold_kv_pairs} cold pairs, {len(warm_kv_times)} warm-cache pairs.")
         if warm_kv_times:
-            print(f"Mean warm-cache pipeline time: {statistics.mean(warm_kv_times):.3f}s (excludes KV construction).")
+            print(f"Mean warm-cache pipeline time: {statistics.mean(warm_kv_times):.3f}s (excludes text/style KV construction).")
     write_json(args.output_dir / "timing.json", {
         "scope": "This invocation; pipeline time excludes loading, warmup, image I/O and saving",
         "conditioning_mode": "cached" if cache is not None else "text",
@@ -311,9 +324,10 @@ def main(argv=None):
         "token_prune": {"enabled": args.token_prune,
                         "samples": [{"id": row["id"], **state[row["id"]]["token_prune"]}
                                     for row in pending if "token_prune" in state.get(row["id"], {})]},
-        "style_kv_cache": {"mode": args.style_kv_mode, "scope": "text_style", "samples": style_kv_samples,
-                           "cold_pairs": cold_kv_pairs, "warm_pairs": len(warm_kv_times),
-                           "mean_warm_pipeline_seconds": statistics.mean(warm_kv_times) if warm_kv_times else None},
+        kv_field: {"mode": "on" if args.kv_mode == "on" else args.style_kv_mode,
+                   "scope": "text_style_content" if args.kv_mode == "on" else "text_style",
+                   "samples": kv_samples, "cold_pairs": cold_kv_pairs, "warm_pairs": len(warm_kv_times),
+                   "mean_warm_pipeline_seconds": statistics.mean(warm_kv_times) if warm_kv_times else None},
     })
     return int(any(state.get(row["id"], {}).get("status") != "ok" for row in cases))
 

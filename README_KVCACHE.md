@@ -1,4 +1,94 @@
-# 文本 + 风格联合逐层 KV cache
+# FLUX.2-klein-4B 风格迁移的 KV 缓存
+
+两种模式都使用 batch 1、CFG 1，参考图顺序固定为 `edit_image=[content, style]`。训练和推理使用相同的注意力结构。LoRA 文件只保存权重，推理时需显式选择对应模式。
+
+| 方案 | LoRA 训练 | 推理 | 两步推理时同一风格已命中缓存 |
+|---|---|---|---|
+| [固定条件时间步](#fixed-kv) | `--kv-mode on` | `--kv-mode on` | 第 0 步算 output + content，第 1 步只算 output |
+| [原有 text_style_kvcache](#text-style-kv) | `--style-kv-mode isolated` | `--style-kv-mode cached` | 两步都算 output + content，按时间步读取 text + style |
+
+<a id="fixed-kv"></a>
+
+## 固定条件时间步的 KV 缓存
+
+[patch_kvcache.py](patch_kvcache.py) 通过 `attach_kvcache(pipe, training=False)` 接入。参数 `--kv-mode on` 和 `--kv-mode=on` 等价，默认 `off`。新模式单独使用，和原有 `--style-kv-mode isolated/cached`、剪层、token pruning、token merging 互斥。
+
+完整序列仍是 `[text, output, content, style]`。双流和单流 block 均使用下表，行代表 query。时间步作用于注意力和 MLP 的调制，包括 shift、scale 和 gate。参考图原有的位置编号保持不变。
+
+| Query | 可读取的 K/V | 时间步 |
+|---|---|---|
+| text | text、style | 0 |
+| output | text、output、content、style | 当前去噪时间步 |
+| content | text、content、style | 0 |
+| style | text、style | 0 |
+
+1. 首次遇到一组文本和风格时，先用 `t=0` 计算一次 text + style，逐层保存 K/V。同一组条件可跨内容图、seed 和去噪步数复用。
+2. 第 0 步把 output 和 content 放在同一次 DiT 前向中，逐层保存 content 的 K/V。content 不能读取 output，因此这些 K/V 与生成噪声无关。缓存中的 K 已完成归一化与 RoPE。
+3. 从第 1 步开始只计算 output 的投影、注意力和 MLP，注意力仍读取全部条件的 K/V。每次新生成都会重新建立 content 缓存。4 步时第 1、2、3 步都走这条路径。
+
+这里的 `t=0` 是条件分支的时间嵌入输入。**第 0 个去噪步骤的 output 仍用调度器给出的真实时间步。** 训练每次前向都重算全部条件，保留梯度，跨训练步不保存 K/V。相较原有方案，content 的可见范围和三个条件的时间调制都发生了变化，需在真实图片上验证线条清晰度、主体数量和风格强度。
+
+### LoRA 训练
+
+在工程根目录执行。下面从已有风格 LoRA 续训，覆盖本地 `train.sh` 中的示例数据路径和学习率。初始化权重的 rank 和目标模块要与训练配置一致。若从头训练，去掉 `--lora_checkpoint`。独立教师 OPD 的用法见 [README_OPD.md](README_OPD.md#fixed-kv-opd)。
+
+```bash
+MODEL=/path/to/FLUX.2-klein-4B
+DATA=/path/to/StyleExpert-40K
+META=/path/to/metadata.json
+PROMPT_CACHE=./models/style_transfer/fixed_prompt_bf16.safetensors
+INIT_LORA=/path/to/validated_style_lora.safetensors
+RUN=./models/style_transfer/kv_fixed
+
+bash train.sh --kv-mode on \
+  --dataset_base_path "$DATA" --dataset_metadata_path "$META" \
+  --model_id_with_origin_paths "$MODEL:transformer/*.safetensors,$MODEL:vae/diffusion_pytorch_model.safetensors" \
+  --prompt_embedding_path "$PROMPT_CACHE" \
+  --height 768 --width 768 --content-max-pixels 1048576 --style-max-pixels 262144 \
+  --lora_checkpoint "$INIT_LORA" --lora_rank 32 \
+  --learning_rate 1e-5 --use_gradient_checkpointing --save_steps 500 \
+  --output_path "$RUN"
+```
+
+`train.sh` 不传新开关时仍默认使用原有 `--style-kv-mode isolated`。直接使用 `accelerate launch examples/flux2/model_training/train.py` 时传 `--kv-mode on`、`--extra_inputs edit_image` 和原有 LoRA 训练参数即可。常规 SFT 随机抽取训练时间步，推理步数在生成时指定。
+
+### 两步推理与对照
+
+沿用上面的 Bash 变量。参考目录示例使用 `content_00.png` 至 `content_03.png`、`style_00.png` 至 `style_03.png`。先用相同 checkpoint 和加载强度比较结构变化，再评估新模式续训的结果。每次修改配置请使用新输出目录。
+
+```bash
+REFS=/path/to/examples
+common=(
+  --model-path "$MODEL" --prompt-embedding-path "$PROMPT_CACHE"
+  --references-dir "$REFS" --content-count 4 --style-count 4
+  --height 768 --width 768 --content-max-pixels 1048576 --style-max-pixels 262144
+  --steps 2 --cfg 1 --seed 0 --dtype bfloat16 --warmup-runs 1
+)
+
+python infer.py "${common[@]}" --style-kv-mode cached \
+  --lora-path "$INIT_LORA" --alpha 0.5 --output-dir ./datasets/outputs/kv_original_2step
+
+python infer.py "${common[@]}" --kv-mode on \
+  --lora-path "$INIT_LORA" --alpha 0.5 --output-dir ./datasets/outputs/kv_fixed_2step
+
+python infer.py "${common[@]}" --kv-mode on \
+  --lora-path "$RUN/step-500.safetensors" --alpha 0.5 --output-dir ./datasets/outputs/kv_fixed_sft_2step
+```
+
+示例中的 `--alpha 0.5` 用于同强度对照，实际按 checkpoint 验证。可将 `--steps 2` 换成 `--steps 4`。不用固定 prompt 时，推理去掉 `--prompt-embedding-path` 并提供对应的 `--prompt`。
+
+### 缓存与计时
+
+- 新模式在 `timing.json` 的 `kv_cache` 字段报告统计，原模式沿用 `style_kv_cache`。按风格分组推理，`mean_warm_pipeline_seconds` 包含每张图第 0 步建立 content 缓存的时间。旧模式和新模式都仍会编码两张参考图。
+- 两步推理时，text + style 冷启动的 `misses/hits` 为 `1/1`，命中时为 `0/2`。每张图的 `content_builds/content_hits` 均为 `1/1`。每层只保留一套 text + style，`bytes` 统计这套缓存的总字节数，`last_content_bytes` 统计最近一张图的临时 content 缓存。
+- 需要查看单步耗时时，用新输出目录追加 `--profile-components`。`component_profile.samples[i].dit_breakdown.forward_seconds.cache_build` 记录 text + style 提取，`cached_compute[0]` 包括 content 提取，`cached_compute[1]` 对应仅计算 output 的第 1 步。设 `--warmup-runs 0` 能记录首张图的冷启动。测端到端延迟时去掉分项计时。
+- Python 进程只常驻最近一组 text + style。文本嵌入、风格 latent、对应位置 ID、guidance、设备或 dtype 变化会触发重建。手动替换权重、LoRA 或加载强度后调用 `pipe.kv_cache.clear()`。命令行每次启动会重新加载模型。
+
+<a id="text-style-kv"></a>
+
+## 原有 text_style_kvcache
+
+以下各节均描述 `--kv-mode off` 时的原有实现。
 
 当前支持 FLUX.2-klein-4B、batch 1、CFG 1，参考图顺序为 `[content, style]`。
 新增逻辑在项目根目录 `patch_style_kv_cache.py`，通过实例级适配接入现有 DiT；没有修改 `diffsynth/` 源文件、模型层数、宽度或参数名。

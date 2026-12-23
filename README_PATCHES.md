@@ -5,6 +5,7 @@
 | 模块 | attach 函数 | 作用 | 入口参数 |
 | --- | --- | --- | --- |
 | `patch_style_kv_cache.py` | `attach_style_kv_cache(pipe, mode)` | 文本 + 风格隔离注意力 / KV 缓存 | `--style-kv-mode` |
+| [`patch_kvcache.py`](README_KVCACHE.md#fixed-kv) | `attach_kvcache(pipe, training=False)` | 文本、风格、内容固定 t=0，第 0 步建立内容缓存，后续只算生成分支 | `--kv-mode on` |
 | `patch_layer_prune.py` | `attach_layer_prune(model, importance_path, target_params_b)` | 按重要性选择参与计算的层，跳过其余层 | `--layer-prune-scores` + `--target-params-b` |
 | `patch_token_prune.py` | `attach_token_prune(model, ...)` | 每层路由全部 token，gather 后计算完整 block，再 scatter 回原位置 | 训练 `--token-prune-keep-ratio`，推理 `--token-prune` |
 | `patch_token_merge.py` | `attach_token_merge(model, algorithm, ratio_mlp, ratio_attn, layers)` | attention 合并 text/style；可选 MLP 合并 output/content | `--token-merge-ratio-mlp` + `--token-merge-ratio-attn`，可选算法/层 |
