@@ -50,6 +50,8 @@
 | `--token-merge-ratio-attn` | `0.0` | text/style 在 Q/K/V 投影前各自的 token **减少**比例，0 关闭 |
 | `--token-merge-layers` | `all` | 两路共同的层选择，支持 `double`、`single` 或原始层号/范围 |
 
+仅推理支持 [`--visualize-datme`](#datme-visualization)，默认关闭。仅在 `datme` 且 MLP 比例大于 0 时可用。
+
 两个比例都为 0 时不 attach merging 补丁，直接运行原模型路径。只设置一个非零比例时另一分支不合并。旧参数 `--token-merge-ratio` 已替换为 `--token-merge-ratio-mlp`；复现旧实验时设置 `--token-merge-ratio-attn 0`。
 
 所有 ToMeSD 分支均接受 `[0, 0.75]`。每个角色期望减少 `floor(ratio * N)` 个 token。图像每个 2×2 单元保留一个锚点，text 每 4 个位置保留一个锚点，边界可能限制实际减少数。`datme` 搭配 MLP 比例 0 和非零 attention 比例时，等价于原 ToMeSD attention-only。
@@ -190,6 +192,53 @@ PY
 降时为负表示比未合并的同缓存基线更慢。用 `attn_text_style050` 衡量加入 MLP 合并后的净收益，用同一比例的 `tomesd_m050_a050` 和 `datme_m050_a050` 判断更换路由的影响。
 
 检查 DaTMe 组 `timing.json` 中的 `token_merge.samples[].datme`。每张图的 `content_builds` 和 `output_builds` 均应为 1，`last_output_source` 应为 `content`。`reused_forwards` 统计后续复用分组的动态前向次数，2 步为 1，4 步为 3，不计条件 prefill。MLP 减少 50% 时 `last_forward_mlp_tokens` 应显示 output 2304 → 1152、content 1024 → 512。
+
+<a id="datme-visualization"></a>
+
+### DaTMe 可视化诊断
+
+给原来的 `python infer.py` 命令加上 `--visualize-datme` 并换一个输出目录即可。下面的独立脚本比较 MLP 50% 和 MLP 50% + attention 50%，只生成 `content_00.png` 与 `style_00.png` 这一对。要复测两步就改 `STEPS=2`。要跑完整 4×4 组合，把两个 count 都改为 4，并更换 `OUT`。
+
+```bash
+set -euo pipefail
+export CUDA_VISIBLE_DEVICES=0
+MODEL=/path/to/FLUX.2-klein-4B
+LORA=/path/to/current_style_lora.safetensors
+REFS=/path/to/references
+STEPS=4
+OUT="./datasets/outputs/datme_maps_s${STEPS}_repeat01"
+
+for attn in 0.0 0.5; do
+  python infer.py \
+    --model-path "$MODEL" --lora-path "$LORA" --alpha 0.5 \
+    --prompt-embedding-path ./models/style_transfer/fixed_prompt_bf16.safetensors \
+    --references-dir "$REFS" --content-count 1 --style-count 1 \
+    --height 768 --width 768 \
+    --content-height 512 --content-width 512 --style-height 512 --style-width 512 \
+    --steps "$STEPS" --cfg 1 --seed 0 --device cuda --dtype bfloat16 \
+    --kv-mode off --style-kv-mode cached \
+    --token-merge-algorithm datme --token-merge-layers all \
+    --token-merge-ratio-mlp 0.5 --token-merge-ratio-attn "$attn" \
+    --visualize-datme --output-dir "$OUT/mlp0.5_attn${attn}"
+done
+```
+
+固定 prompt 缓存路径请按实际情况修改。使用文本编码器时删掉 `--prompt-embedding-path` 整行。
+
+先打开 `$OUT/mlp0.5_attn0.5/datme/out_0_0/overview.png`。上排为模型看到的 content 中心裁剪图及其四张图，下排为生成结果及 output 的四张图。两排共用色标。output 的重要性来自缩放后的 content 分数图，角色、组大小和距离则由 output 自身的实际分组决定。
+
+每对图片在 `datme/out_<content序号>_<style序号>/` 下另存 8 张独立 PNG。下面的文件名前缀分别为 `content_` 和 `output_`。每个网格位置对应 16×16 像素，按最近邻放大，保留 token 边界。
+
+| 文件后缀 | 含义 |
+| --- | --- |
+| `importance.png` | 空间高频残差，深紫为低分，黄为高分。每对图片按两路共同的最小值、最大值线性映射 |
+| `roles.png` | 橙色为 Source，蓝色为 Destination，绿色为独立保护的 token。蓝色位置也可能没有接收到 Source |
+| `group_size.png` | 每个位置所在组的总 token 数，包含 Destination 自身。灰色为 1，越红组越大，32 及以上用最深色 |
+| `distance.png` | Source 到实际匹配 Destination 的二维欧氏距离，单位为各自网格的 token 间距。非 Source 灰色，越紫越远，16 及以上用最深色 |
+
+组大小和距离使用对数色标。先对照模糊区域与深红、深紫区域是否重合，再查看 `stats.json` 中的实际接收位置数、最大组大小、处在至少 8 个成员的组中的 token 占比，以及仅按 Source 统计的距离 P95 和最大值。统计值不受色标上限截断。相同 content、尺寸和 MLP 比例下，两组实验的分组图应一致，便于单独观察 attention 对结果的影响。
+
+诊断读取推理实际使用的分组，不额外执行 DiT 或重新匹配。热图转到 CPU、绘制和保存均在 pipeline 计时结束后执行。正式测速建议关闭诊断。原始预测、三联图和评测清单保持原路径。诊断文件缺失时，同参数重跑会重新生成缺失文件对应的样本。
 
 ### LoRA 适配训练
 

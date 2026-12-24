@@ -280,7 +280,7 @@ def datme_importance(latents, grid):
 
 
 @torch.no_grad()
-def datme_groups(importance, ratio):
+def datme_groups(importance, ratio, *, capture=None):
     """Global assignment on one role's grid, with independent high-score tokens."""
     batch, _, height, width = importance.shape
     count = height * width
@@ -288,6 +288,9 @@ def datme_groups(importance, ratio):
     kept = count - removed
     retained_ids = torch.arange(kept, device=importance.device).expand(batch, -1)
     if not removed:
+        if capture is not None:
+            capture.update(importance=importance, group=retained_ids,
+                           sources=retained_ids[:, :0], destinations=retained_ids[:, :0])
         return retained_ids, kept
 
     # Ascending score: sources, destinations, then floor(kept/2) singletons.
@@ -310,7 +313,13 @@ def datme_groups(importance, ratio):
         dx = x[:, start:end, None] - dst_x
         compact[:, start:end] = dy.square_().addcmul_(dx, dx).argmin(dim=-1)
     compact[:, removed:] = retained_ids
-    return torch.empty_like(order).scatter_(1, order, compact), kept
+    group = torch.empty_like(order).scatter_(1, order, compact)
+    if capture is not None:
+        # Keep the exact role-local assignments, including the chosen ties.
+        # Device transfer and rendering happen after the timed pipeline call.
+        capture.update(importance=importance, group=group, sources=order[:, :removed],
+                       destinations=order[:, removed:removed + n_dst])
+    return group, kept
 
 
 @torch.no_grad()
@@ -429,6 +438,7 @@ class TokenMerge:
         self.cached_condition_counts = {}
         self.uses_datme = config["algorithm"] == "datme" and config["ratio_mlp"] > 0
         self.last_datme = {}
+        self.datme_capture = None
 
     def config(self):
         config = {**self.options, "selected_layers": self.selected_layers,
@@ -485,13 +495,14 @@ class TokenMerge:
         report = state.setdefault("report", {"content_builds": 0, "output_builds": 0, "reused_forwards": 0})
         clean = latents[:, content.start:content.start + content.count]
         importance = datme_importance(clean, content)
-        content_idx, n_content = datme_groups(importance, ratio)
+        capture = self.datme_capture
+        content_idx, n_content = datme_groups(importance, ratio, capture=capture["content"] if capture else None)
         report["content_builds"] += 1
         # SFT and inference use identical information. Resize the scores only,
         # then rank and match on the output grid independently of content IDs.
         output_scores = F.interpolate(importance, size=(output.height, output.width),
                                       mode="bilinear", align_corners=False)
-        out_idx, n_out = datme_groups(output_scores, ratio)
+        out_idx, n_out = datme_groups(output_scores, ratio, capture=capture["output"] if capture else None)
         report["output_builds"] += 1
         report["last_output_source"] = "content"
 

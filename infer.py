@@ -52,6 +52,8 @@ def parser():
     p.add_argument("--token-prune", action="store_true",
                    help="Gather tokens using learned deterministic routers from the SAME --lora-path checkpoint")
     add_token_merge_arguments(p)
+    p.add_argument("--visualize-datme", action="store_true",
+                   help="Export per-image content/output DaTMe MLP maps and an overview (requires datme and MLP ratio > 0).")
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--steps", type=int, default=4)
     p.add_argument("--cfg", type=float, default=1.0)
@@ -83,6 +85,8 @@ def build_cases(args):
                                  "target_params_b": args.target_params_b} if args.layer_prune_scores else None,
                     edit_image_auto_resize=reference_sizes is None, reference_sizes=reference_sizes,
                     embedded_guidance=4.0, rand_device="cpu")
+    if args.visualize_datme:
+        settings["visualize_datme"] = True
     cases = []
     for i in range(args.content_count):
         for j in range(args.style_count):
@@ -120,6 +124,8 @@ def main(argv=None):
     args = parser().parse_args(argv)
     merging = validate_token_merge_options(args.token_merge_algorithm, args.token_merge_ratio_mlp,
                                             args.token_merge_ratio_attn, args.token_merge_layers)
+    if args.visualize_datme and (args.token_merge_algorithm != "datme" or not args.token_merge_ratio_mlp):
+        raise ValueError("--visualize-datme requires --token-merge-algorithm datme and --token-merge-ratio-mlp > 0")
     if (args.layer_prune_scores is None) != (args.target_params_b is None):
         raise ValueError("Use --layer-prune-scores and --target-params-b together")
     if args.kv_mode == "on" and (args.style_kv_mode not in (None, "off") or args.layer_prune_scores
@@ -180,6 +186,8 @@ def main(argv=None):
                          "infer.py", "eval/generate.py", "eval/common.py", "diffsynth/pipelines/flux2_image.py", "diffsynth/models/flux2_dit.py", "fixed_prompt.py", "image_sizes.py", "inference_profile.py", "patch_style_kv_cache.py", "patch_layer_prune.py", "patch_token_prune.py", "patch_token_merge.py", "token_merge_options.py")}}
     if args.kv_mode == "on":
         specification["implementation"]["patch_kvcache.py"] = sha256_file(root / "patch_kvcache.py")
+    if args.visualize_datme:
+        specification["implementation"]["datme_visualization.py"] = sha256_file(root / "datme_visualization.py")
     identity = fingerprint(specification)
     config_path = args.output_dir / "infer_config.json"
     if config_path.exists():
@@ -193,12 +201,17 @@ def main(argv=None):
     print(f"Evaluation manifest: {args.output_dir / 'manifest.jsonl'} ({len(cases)} pairs)")
     if args.plan_only:
         return 0
+    if args.visualize_datme:
+        from datme_visualization import diagnostics_complete, save_datme_visualization
+        diagnostic_root = args.output_dir / "datme"
+        print(f"DaTMe diagnostics will be saved under {diagnostic_root}/<pair>/overview.png")
     state_path = args.output_dir / "infer_state.json"
     state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.exists() else {}
     pending = [row for row in cases if not (
         state.get(row["id"], {}).get("status") == "ok"
         and (args.output_dir / row["output"]).exists()
         and (args.output_dir / row["preview"]).exists()
+        and (not args.visualize_datme or diagnostics_complete(diagnostic_root / row["id"]))
         and state[row["id"]].get("sha256") == sha256_file(args.output_dir / row["output"]))]
     if not pending:
         print("All predictions and previews already exist; prediction hashes verified.")
@@ -260,6 +273,9 @@ def main(argv=None):
         try:
             content, style = images[row["content"]], images[row["style"]]
             components = None
+            if args.visualize_datme:
+                # Capture only real samples, with fresh state even on a text/style KV hit.
+                merge_controller.datme_capture = {"content": {}, "output": {}}
             kv_before = kv_controller.stats() if kv_controller is not None else None
             if args.profile_components:
                 result, components = profile_inference(pipe, lambda: generate(content, style), args.device)
@@ -273,6 +289,10 @@ def main(argv=None):
                     torch.cuda.synchronize(args.device)
                 elapsed = time.perf_counter() - start
             save_outputs(args.output_dir, row, content, style, result, (args.width, args.height))
+            if args.visualize_datme:
+                save_datme_visualization(diagnostic_root / row["id"], merge_controller.datme_capture,
+                                         content, result, steps=args.steps,
+                                         ratio_mlp=args.token_merge_ratio_mlp, ratio_attn=args.token_merge_ratio_attn)
             times.append(elapsed)
             state[row["id"]] = {"status": "ok", "pipeline_seconds": elapsed,
                                 "sha256": sha256_file(args.output_dir / row["output"])}
@@ -290,9 +310,14 @@ def main(argv=None):
                 state[row["id"]]["token_prune"] = token_controller.stats()
             if merge_controller is not None:
                 state[row["id"]]["token_merge"] = merge_controller.stats()
+            if args.visualize_datme:
+                state[row["id"]]["datme_overview"] = f'datme/{row["id"]}/overview.png'
         except Exception as exc:
             state[row["id"]] = {"status": "error", "error": f"{type(exc).__name__}: {exc}"}
             print(f"{row['id']}: {exc}", file=sys.stderr)
+        finally:
+            if args.visualize_datme:
+                merge_controller.datme_capture = None
         write_json(state_path, state)
         print(f"{index + 1}/{len(pending)} {row['id']}: {state[row['id']]['status']}", flush=True)
     if times:

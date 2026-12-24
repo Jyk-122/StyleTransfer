@@ -60,20 +60,21 @@ def reference_image_size(image, spec):
     return width, height
 
 
+def prepare_reference_image(image, spec):
+    """Match the pipeline's bilinear resize and center crop without stretching."""
+    width, height = reference_image_size(image, spec)
+    scale = max(width / image.width, height / image.height)
+    image = image.resize((round(image.width * scale), round(image.height * scale)), Image.Resampling.BILINEAR)
+    left, top = round((image.width - width) / 2), round((image.height - height) / 2)
+    return image.crop((left, top, left + width, top + height))
+
+
 def prepare_reference_images(images, settings):
     if settings is None:
         return images  # Keep the original pipeline's preprocessing when no new flags are used.
     if not isinstance(images, (list, tuple)) or len(images) != 2:
         raise ValueError("Reference size options require edit_image=[content, style]")
-    prepared = []
-    for role, image in zip(("content", "style"), images):
-        width, height = reference_image_size(image, settings[role])
-        # Match the pipeline's bilinear resize + center crop, without stretching the image.
-        scale = max(width / image.width, height / image.height)
-        image = image.resize((round(image.width * scale), round(image.height * scale)), Image.Resampling.BILINEAR)
-        left, top = round((image.width - width) / 2), round((image.height - height) / 2)
-        prepared.append(image.crop((left, top, left + width, top + height)))
-    return prepared
+    return [prepare_reference_image(image, settings[role]) for role, image in zip(("content", "style"), images)]
 
 
 class ReferenceImageLoader:

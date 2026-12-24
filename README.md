@@ -17,6 +17,8 @@
 
 **全局空间版 DaTMe**　[推理、耗时对照与 LoRA 续训脚本](README_PATCHES.md#datme)。训练和推理都从 content 提取一张空间重要性图。MLP 对 content 和 output 分别做全局排名、全局空间最近邻匹配，跨层、跨去噪步复用。attention 沿用 text/style ToMeSD。两路各减少 50% 时使用 `--token-merge-algorithm datme --token-merge-ratio-mlp 0.5 --token-merge-ratio-attn 0.5`。该实验使用 `--kv-mode off`，推理搭配 `--style-kv-mode cached`，训练搭配 `--style-kv-mode isolated`。
 
+推理加 `--visualize-datme` 可导出 [DaTMe 可视化诊断](README_PATCHES.md#datme-visualization)。打开输出目录下的 `datme/out_0_0/overview.png`，对照原图、生成结果和两路的空间重要性、角色、合并组大小与匹配距离。
+
 ## Introduction
 
 Welcome to the magical world of Diffusion models! DiffSynth-Studio is an open-source Diffusion model engine developed and maintained by the [ModelScope Community](https://www.modelscope.cn/) team. We hope to foster technological innovation through framework construction, aggregate the power of the open-source community, and explore the rich capabilities of generative model technology!
