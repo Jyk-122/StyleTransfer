@@ -12,44 +12,53 @@
 
 原 `style_kv_cache.py` 已改名；运行时属性仍叫 `pipe.style_kv_cache`，原有 `--style-kv-mode` 参数保持可用。
 
-## ToMeSD text/style attention merging
+<a id="datme"></a>
 
-当前主线固定为 `tomesd`（局部匹配 + AVG + 广播恢复），**attention 仅合并 text 和 style，二者分别匹配；content/output 均不进行 attention merging**。本轮实验将 MLP 比例固定为 **0**，所有 MLP token 保持完整。默认所有双流/单流层、所有去噪时间步使用同一比例，主要验收保持 **4 步、CFG 1**。推理基于 `text_style_kvcache cached`，LoRA 适配训练使用 `isolated`。
+## 全局空间版 DaTMe 与 ToMeSD
 
-`--token-merge-ratio-attn` 的作用对象已从 output/content 改为 text/style。例如 0.25 表示 text、style 各自减少 25%，不是整个序列减少 25%。两个类型互不匹配；attention 输出恢复到原始长度后再进入完整残差与 MLP，每层重新计算分组。style 支持矩形网格和边界窗口，text 使用一维序列窗口；沿用联合 KV pipeline 的 batch size 1 限制。
+`--token-merge-algorithm datme` 让 **MLP 对 content、output 分别做全局重要性排名和全局空间最近邻匹配**。训练和推理共用相同规则，每个输入样本只需构建两份匹配关系，所有选中层和去噪步复用。attention 仍用原有 ToMeSD，分别处理 text、style，保留完整的 content/output Q/K/V 和原始 RoPE。实验统一使用 `text_style_kvcache` 和 CFG 1，推理用 `cached`，训练用 `isolated`，与固定三路条件的 `--kv-mode on` 互斥。
 
-`--token-merge-ratio-mlp` 保留原有 output/content MLP 合并能力，供后续独立实验使用；**本轮命令显式设置为 0.0**。
+### 空间分数、分组与复用
+
+这里采用 [DaTMe 论文 §3.2–3.3](https://arxiv.org/html/2610.22370v1#S3) 的空间残差、保护集合和空间最近邻思想，针对少步风格迁移做了适配。省略时间差分和双轴交集，直接用 content 的空间结构指导两路 MLP。分组不读取训练目标、带噪 output 或上一步预测的干净 latent。
+
+1. 在第一次动态 DiT 前向中，将投影前的 content latent 还原为二维网格。以 fp32 计算 `||X - Up(Down(X))||₂`，高、宽各用面积插值缩小到约 1/4，双线性上采样回原尺寸，最后沿通道取 L2 范数。
+2. content 直接使用原分数图。output 将这张**分数图**双线性缩放到自身网格后独立排名。两路各自按网格内全部 N 个 token 从低分到高分排序，同分保持原网格行优先顺序。
+3. 每路最低分的 `R = floor(r * N)` 个 token 为 source。剩余 `K = N - R` 个中，最高分的 `floor(K/2)` 个独立保护，既不合入邻居也不接收邻居，其余 `ceil(K/2)` 个为 destination。该保护比例是本项目的单轴适配。
+4. 每个 source 在**本角色全部 destination** 中，按原网格坐标的二维欧氏距离选择最近邻。等距时取排序靠前者。允许跨越原 4×4 边界，平坦区可以承担更多合并，细节区可以保留更多 token。大网格仅对 source 分批，每批保留完整候选集。
+5. 每层用当前特征对组内成员求均值，MLP 后按原索引广播恢复，再走残差。两路紧凑索引区间互不重叠，可以一起执行一次 scatter 和一次 gather。复用的只有分组索引和组大小，每层的 MLP 输出仍独立计算。
+
+以 `--token-merge-ratio-mlp 0.5`、512² content 和 768² output 为例，两路均使用整张网格的预算。
+
+| 角色 | 网格 | 原始 token | Source | Destination | 独立保护 | 进入 MLP |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| content | 32×32 | 1024 | 512 | 256 | 256 | 512 |
+| output | 48×48 | 2304 | 1152 | 576 | 576 | 1152 |
+
+1、2、4 步推理都只计算 **1 张 content 分数图、2 份 MLP 匹配关系**。随机时间步 SFT 每个样本也只构建一次，梯度检查点重算复用该次前向的分组。换图后即使命中相同的 text/style KV 也重新分组。cached 推理仅在条件缓存建立时逐层执行 text/style 的 ToMeSD 匹配。联合 KV 仍要求 batch size 1。
+
+固定分组不会随去噪过程中新生成的描边或纹理调整。质量对照时请特别检查这些细节，以及平坦区域的 source 到最近 destination 距离较远时的表现。
 
 ### 统一参数
 
-`infer.py` 和 `bash train.sh ...` 使用相同参数：
+`infer.py` 和 `bash train.sh ...` 使用相同的 merging 参数。
 
 | 参数 | 默认值 | 含义 |
 | --- | --- | --- |
-| `--token-merge-algorithm` | `tomesd` | 本轮固定 ToMeSD；历史 `toma` / `tomesd_mlerp` 仍支持 MLP-only 对照 |
-| `--token-merge-ratio-mlp` | `0.0` | output/content 的 MLP token **减少**比例；本轮固定为 0 |
-| `--token-merge-ratio-attn` | `0.0` | text/style 在 Q/K/V 投影之前各自的 token **减少**比例；0 关闭 |
-| `--token-merge-layers` | `all` | 两路共同使用的层选择；支持 `double`、`single` 或原始层号/范围 |
+| `--token-merge-algorithm` | `tomesd` | MLP 选 `datme` 或 `tomesd` 时均可搭配 ToMeSD attention。`toma` / `tomesd_mlerp` 仅支持 MLP |
+| `--token-merge-ratio-mlp` | `0.0` | output/content 各自的 MLP token **减少**比例。DaTMe 支持 `[0, 1)`，0 关闭 |
+| `--token-merge-ratio-attn` | `0.0` | text/style 在 Q/K/V 投影前各自的 token **减少**比例，0 关闭 |
+| `--token-merge-layers` | `all` | 两路共同的层选择，支持 `double`、`single` 或原始层号/范围 |
 
 两个比例都为 0 时不 attach merging 补丁，直接运行原模型路径。只设置一个非零比例时另一分支不合并。旧参数 `--token-merge-ratio` 已替换为 `--token-merge-ratio-mlp`；复现旧实验时设置 `--token-merge-ratio-attn 0`。
 
-ToMeSD 的两路比例均接受 `[0, 0.75]`。实际减少数为每个角色的 `floor(ratio * N)`，受锚点数量限制：图像每个 2×2 单元保留一个锚点，text 序列每 4 个位置保留一个锚点；小图、窄图及边缘 tile 可能达不到请求比例，实际数量分别记录。attention 非零时算法必须为 `tomesd`，其他算法会在加载模型前报错。
+所有 ToMeSD 分支均接受 `[0, 0.75]`。每个角色期望减少 `floor(ratio * N)` 个 token。图像每个 2×2 单元保留一个锚点，text 每 4 个位置保留一个锚点，边界可能限制实际减少数。`datme` 搭配 MLP 比例 0 和非零 attention 比例时，等价于原 ToMeSD attention-only。
 
 层号为原始 **0-based** 编号，范围两端都包含，例如 `double_0-4,single_5-19`。Klein 4B 对应 `double_0`–`double_4`、`single_0`–`single_19`。attach 时按实际模型层数校验，保留参数名和 LoRA checkpoint 键名。
 
-### Training-free 三组对照实验
+### Training-free 推理与对照
 
-使用同一份已接受的风格 LoRA，不进行新增训练。固定 **MLP merging=0、4 步、CFG 1、seed 0、bf16、所有层、text_style_kvcache cached**，仅改变 text/style 的 attention 合并比例：
-
-| 输出子目录 | MLP 减少比例 | text/style attention 减少比例 | content/output attention |
-| --- | ---: | ---: | --- |
-| `baseline` | 0% | 0% | 完整 |
-| `attn_text_style025` | 0% | 各 25% | 完整 |
-| `attn_text_style050` | 0% | 各 50% | 完整 |
-
-在**项目根目录的 Bash shell** 中执行下面整段，先修改顶部路径。输出尺寸为 **768×768**，content/style 均为 **512×512**；LoRA alpha 示例为 0.5，所有组必须保持相同。参考图文件名为 `content_00.png`–`content_03.png`、`style_00.png`–`style_03.png`。
-
-两轮共启动 **6 次独立推理进程**，串行使用同一张 GPU、同一 attention 后端：`profile` 轮拆分缓存建立与 DiT 计算；`latency` 轮关闭 profiler，作为端到端速度的主要依据。每组都有一次不计时的预热。
+在项目根目录的 Bash 中先执行公共配置。固定同一 LoRA、加载强度、输入、seed、所有层和 attention 后端。主验收用 **4 步、CFG 1**，复测两步时改 `MERGE_STEPS=2` 再执行整段。输入文件名为 `content_00.png`–`content_03.png` 和 `style_00.png`–`style_03.png`。
 
 ```bash
 set -euo pipefail
@@ -59,7 +68,8 @@ MERGE_MODEL="/data3/jiangyikun/AIGC/models/FLUX.2-klein-4B"
 MERGE_LORA="/path/to/current_style_lora.safetensors"
 MERGE_REFS="/data3/jiangyikun/AIGC/StyleExpert/assets/examples"
 MERGE_ALPHA=0.5
-MERGE_RUN_ROOT="./datasets/outputs/tf_tomesd_condition_attn_repeat01"
+MERGE_STEPS=4
+MERGE_RUN_ROOT="./datasets/outputs/tf_datme_global_s${MERGE_STEPS}_repeat01"
 MERGE_PROMPT_CACHE=""  # 可填已验证的固定 prompt .safetensors；留空使用文本编码器
 
 merge_common=(
@@ -69,61 +79,79 @@ merge_common=(
   --height 768 --width 768
   --content-height 512 --content-width 512
   --style-height 512 --style-width 512
-  --steps 4 --cfg 1 --seed 0
+  --steps "$MERGE_STEPS" --cfg 1 --seed 0
   --device cuda --dtype bfloat16
-  --style-kv-mode cached --warmup-runs 1
-  --token-merge-algorithm tomesd --token-merge-layers all
-  --token-merge-ratio-mlp 0.0
+  --kv-mode off --style-kv-mode cached --warmup-runs 1
+  --token-merge-layers all
 )
 if [[ -n "$MERGE_PROMPT_CACHE" ]]; then
   merge_common+=(--prompt-embedding-path "$MERGE_PROMPT_CACHE")
 fi
-
-run_merge_suite() {
-  local phase="$1"
-  shift
-  local attn name
-  for attn in 0.00 0.25 0.50; do
-    name="attn_text_style${attn/./}"
-    if [[ "$attn" == 0.00 ]]; then
-      name=baseline
-    fi
-    python infer.py "${merge_common[@]}" "$@" \
-      --token-merge-ratio-attn "$attn" \
-      --output-dir "$MERGE_RUN_ROOT/$phase/$name"
-  done
-}
-
-run_merge_suite profile --profile-components
-run_merge_suite latency
 ```
 
-每次复测更换 `MERGE_RUN_ROOT`；已有成功图片会被跳过，同目录重跑不会重新计时。实现文件哈希和两个比例都参与实验身份，不要沿用旧版本实验目录。若中断后续跑，正式速度对照应另建目录完整重跑。质量比较查看 `latency/<配置>/out_*_triplet.jpg`；评测使用原始 `out_*.png` / `manifest.jsonl`。
+**单跑 DaTMe 50% + ToMeSD attention 50%**。只测 DaTMe MLP 时将 `--token-merge-ratio-attn` 设为 0，并换一个输出目录。
+
+```bash
+python infer.py "${merge_common[@]}" \
+  --token-merge-algorithm datme \
+  --token-merge-ratio-mlp 0.5 --token-merge-ratio-attn 0.5 \
+  --profile-components --output-dir "$MERGE_RUN_ROOT/quick_datme050"
+```
+
+**批量对照**。下面的每行依次给出目录、MLP 算法、MLP 减少比例、attention 减少比例。前 3 组保留原来的 attention-only 对照。其余各组固定 attention 为 50%，同一 MLP 比例下比较 ToMeSD 与 DaTMe 的线条、风格强度和耗时。最后一组用于探索提高压缩率后的画质。可按需删减，汇总时保留第一行 baseline。
+
+```bash
+merge_cases=(
+  "baseline           tomesd 0     0"
+  "attn_text_style025 tomesd 0     0.25"
+  "attn_text_style050 tomesd 0     0.50"
+  "tomesd_m025_a050   tomesd 0.25  0.50"
+  "datme_m025_a050    datme  0.25  0.50"
+  "tomesd_m050_a050   tomesd 0.50  0.50"
+  "datme_m050_a050    datme  0.50  0.50"
+  "datme_m0625_a050   datme  0.625 0.50"
+)
+for phase in profile latency; do
+  phase_args=("${merge_common[@]}")
+  if [[ "$phase" == profile ]]; then
+    phase_args+=(--profile-components)
+  fi
+  for spec in "${merge_cases[@]}"; do
+    read -r name algorithm mlp attn <<< "$spec"
+    python infer.py "${phase_args[@]}" \
+      --token-merge-algorithm "$algorithm" \
+      --token-merge-ratio-mlp "$mlp" --token-merge-ratio-attn "$attn" \
+      --output-dir "$MERGE_RUN_ROOT/$phase/$name"
+  done
+done
+```
+
+每组分别启动 `profile` 和 `latency` 两次独立进程。每次复测更换 `MERGE_RUN_ROOT`，已成功的图片会被跳过。质量比较查看 `latency/<配置>/out_*_triplet.jpg`，放大检查细线、边界、材质和主体数量时用原始 `out_*.png`。量化评测使用 `manifest.jsonl`。
 
 ### 缓存计时口径与汇总命令
 
-生成按风格组织，同一风格跨内容复用四个时间步的 text/style KV。`--warmup-runs 1` 已为第一种风格建立缓存，预热不计入结果；所以每组 16 张正式输出预计为 **3 张冷缓存图片 + 13 张完全命中图片**。冷缓存图片为 `misses=4, hits=0`，完全命中为 `misses=0, hits=4`。这里的“冷”只指 KV 未命中，模型加载和预热已经完成。
+生成按风格组织，同一风格跨内容复用各时间步的 text/style KV。`--warmup-runs 1` 已为第一种风格建立缓存，预热不计入结果。每组 16 张正式输出预计为 **3 张冷缓存图片 + 13 张完全命中图片**。冷缓存图片为 `misses=步数, hits=0`，完全命中为 `misses=0, hits=步数`。
 
 | 指标 | 来源及含义 |
 | --- | --- |
-| KV 建立耗时 | `profile` 轮的 `component_profile.dit_breakdown.mean_seconds_when_present.cache_build`；只在发生建立的图片中平均，每张含四个时间步的 prefill 之和 |
-| 命中后的 DiT 耗时 | `profile` 轮仅取完全命中图片的 `dit_breakdown.seconds.cached_compute`；含四步动态计算，不含 prefill 或 VAE |
+| KV 建立耗时 | `profile` 轮的 `component_profile.dit_breakdown.mean_seconds_when_present.cache_build`，只在发生建立的图片中平均，每张含所有步的 prefill 之和 |
+| 命中后的 DiT 耗时 | `profile` 轮仅取完全命中图片的 `dit_breakdown.seconds.cached_compute`，含所有步动态计算和 DaTMe 分组，不含 prefill 或 VAE |
 | 冷缓存 pipeline 耗时 | `latency` 轮 `style_kv_cache.samples` 中 `misses > 0` 的 `pipeline_seconds` 均值 |
 | 命中后的 pipeline 耗时 | `latency` 轮的 `style_kv_cache.mean_warm_pipeline_seconds`，作为主要速度指标 |
 
 pipeline 计时均不含模型加载、预热、文件读取和结果保存。冷缓存图片也会执行 `cached_compute`，因此不能把该阶段的全体均值当成完全命中图片的 DiT 均值；`mean_seconds.cache_build` 会把命中图片的零值平均进去，应使用 `mean_seconds_when_present`。profiler 有插桩开销，正式降时比例使用 `latency` 轮。
 
-两轮完成后，在同一 Bash 会话中运行下面的三组汇总。要求每组完整生成 16 张，且冷/热样本数正确。
+两轮完成后，在同一 Bash 会话中运行汇总。要求每组完整生成 16 张，且冷/热样本数正确。
 
 ```bash
-python - "$MERGE_RUN_ROOT" <<'PY'
+python - "$MERGE_RUN_ROOT" "$MERGE_STEPS" "${merge_cases[@]}" <<'PY'
 import json
 from pathlib import Path
 import statistics
 import sys
 
-root = Path(sys.argv[1])
-names = ["baseline" if a == 0 else f"attn_text_style{a:03d}" for a in (0, 25, 50)]
+root, steps = Path(sys.argv[1]), int(sys.argv[2])
+names = [spec.split()[0] for spec in sys.argv[3:]]
 rows = []
 for name in names:
     reports, warm_ids = {}, {}
@@ -131,8 +159,8 @@ for name in names:
         path = root / phase / name / "timing.json"
         report = json.loads(path.read_text(encoding="utf-8"))
         samples = report["style_kv_cache"]["samples"]
-        cold = [s for s in samples if s["misses"] == 4 and s["hits"] == 0]
-        warm = [s for s in samples if s["misses"] == 0 and s["hits"] == 4]
+        cold = [s for s in samples if s["misses"] == steps and s["hits"] == 0]
+        warm = [s for s in samples if s["misses"] == 0 and s["hits"] == steps]
         if report["successful_pairs"] != 16 or (len(cold), len(warm)) != (3, 13):
             raise SystemExit(f"{path}: 需要完整的 16 张结果（3 cold / 13 warm）；请检查配置或使用新目录重跑")
         reports[phase] = report
@@ -159,22 +187,35 @@ for name, build_s, warm_dit_s, cold_s, warm_s in rows:
 PY
 ```
 
-降时为负表示比未合并的同缓存基线更慢。用 baseline 对照条件压缩的增量影响，确认 MLP 比例始终为 0；重点同时观察主体数量、布局、细节、清晰度及风格强度。
+降时为负表示比未合并的同缓存基线更慢。用 `attn_text_style050` 衡量加入 MLP 合并后的净收益，用同一比例的 `tomesd_m050_a050` 和 `datme_m050_a050` 判断更换路由的影响。
+
+检查 DaTMe 组 `timing.json` 中的 `token_merge.samples[].datme`。每张图的 `content_builds` 和 `output_builds` 均应为 1，`last_output_source` 应为 `content`。`reused_forwards` 统计后续复用分组的动态前向次数，2 步为 1，4 步为 3，不计条件 prefill。MLP 减少 50% 时 `last_forward_mlp_tokens` 应显示 output 2304 → 1152、content 1024 → 512。
 
 ### LoRA 适配训练
 
-训练和推理传入同一组比例。先完成 training-free 选型，再从当前风格 LoRA 初始化，例如：
+先完成 training-free 选型，再用相同算法、比例和层选择续训。下面是可独立执行的 DaTMe 50% + ToMeSD attention 50% 示例。修改模型、数据、固定 prompt 缓存和 LoRA 路径，rank 和目标模块应与初始化 LoRA 一致。学习率为示例值。
 
 ```bash
-bash train.sh \
-  --lora_checkpoint /path/to/current_style_lora.safetensors \
-  --token-merge-algorithm tomesd \
-  --token-merge-ratio-mlp 0.0 --token-merge-ratio-attn 0.25 \
-  --style-kv-mode isolated \
-  --output_path ./models/style_transfer/merge_tomesd_attn_text_style025
+MODEL=/path/to/FLUX.2-klein-4B
+DATA=/path/to/StyleExpert-40K
+META=/path/to/metadata.json
+PROMPT_CACHE=./models/style_transfer/fixed_prompt_bf16.safetensors
+INIT_LORA=/path/to/current_style_lora.safetensors
+
+bash train.sh --kv-mode off --style-kv-mode isolated \
+  --dataset_base_path "$DATA" --dataset_metadata_path "$META" \
+  --model_id_with_origin_paths "$MODEL:transformer/*.safetensors,$MODEL:vae/diffusion_pytorch_model.safetensors" \
+  --prompt_embedding_path "$PROMPT_CACHE" \
+  --height 768 --width 768 \
+  --content-height 512 --content-width 512 --style-height 512 --style-width 512 \
+  --lora_checkpoint "$INIT_LORA" --lora_rank 32 \
+  --token-merge-algorithm datme --token-merge-layers all \
+  --token-merge-ratio-mlp 0.5 --token-merge-ratio-attn 0.5 \
+  --learning_rate 1e-5 --use_gradient_checkpointing --save_steps 500 \
+  --output_path ./models/style_transfer/datme_global_m050_a050
 ```
 
-数据路径、学习率等沿用服务器当前配置；本地 `train.sh` 仍是早期配置快照。训练要求 raw-image `sft`、`--lora_base_model dit`、`--extra_inputs edit_image`。只更新同一组原有 LoRA，不新增 router、merging 权重或预算 loss。条件分支每步重算并保留梯度，不能 detach 成持久缓存；未指定 KV 模式时自动选用 `isolated`。
+本地 `train.sh` 的数据路径和学习率是早期配置快照。传入 merging 参数时，脚本会撤去默认的 `--kv-mode on`。启用 merging 且未指定 KV 模式时，Python 训练入口自动选择 `isolated`，条件分支每步重算并保留梯度。训练要求 raw-image `sft`、`--lora_base_model dit` 和 `--extra_inputs edit_image`。显式传入某一路参考图宽高会覆盖该路默认的像素上限。
 
 离散匹配在 `no_grad` 下计算；merge → attention/MLP → unmerge 保留梯度。固定锚点不消费去噪 RNG，梯度检查点携带本次 forward 的不可变布局，支持不同尺寸的梯度累积。保存的 `.safetensors` 仍为标准 LoRA 参数；推理或续训时再次传入相同 merging 参数，配置另存为 `token_merge.json`。直接 Python 训练入口在 merging 模式下也默认使用 `pipe.dit.` 导出前缀，推理加载不需要转换。推理 `--alpha` 继续独立控制加载强度。
 
@@ -186,11 +227,11 @@ bash train.sh \
 
 **Attention / RoPE**：在原 LayerNorm/时间步调制之后、Q/K/V 投影之前合并 text/style；content/output 的特征及 Q/K/V 序列完整保留。合并组使用 destination 的原始 RoPE，未合并 token 保留自身原始位置；通过索引选取原始 cos/sin，不重新编号或平均 cos/sin。缩短后的 text 前缀、style 后缀长度同步传给隔离注意力，text/style 仍只能读取彼此，content/output 仍可读取所有保留的 token。当前不加按组大小的 attention logit 补偿。
 
-**联合 KV**：cached 模式在每层条件 prefill 中执行 text/style merging，保存压缩后、已经应用 RoPE 的 K/V。attention 输出恢复为完整 text/style 序列后再执行 MLP 和下一层，因此不改变原始 image/text IDs。缓存命中后仅计算完整的 content/output，读取较短的条件 K/V，不重复做条件匹配，也不合并 content/output。attach attention merging 时清空已有 KV banks，避免复用改造前的完整缓存。isolated 训练按相同规则每步重算条件，梯度完整保留。
+cached 模式在每层条件 prefill 中执行 text/style merging，保存压缩后、已经应用 RoPE 的 K/V。attention 输出恢复为完整 text/style 序列后再执行 MLP 和下一层，因此不改变原始 image/text IDs。缓存命中后，attention 使用完整的 content/output 和较短的条件 K/V，不重复做条件匹配。attach attention merging 时清空已有 KV banks。isolated 训练按相同规则每步重算条件，梯度完整保留。
 
 两种 KV 模式计算语义一致，但不承诺逐位相同；矩阵形状和 attention 规约顺序造成的浮点误差可能改变接近并列的匹配结果。正式质量与速度对照统一使用 `cached`。
 
-**MLP 与融合投影**：本轮 MLP=0，所有 MLP 输入保持原长。单流 block 在条件 prefill / isolated 阶段需要分别计算短 attention 和完整 MLP，通过原融合权重的行/列切片实现。缓存命中后没有条件 token 需要合并，MLP=0 时直接使用原融合 Linear。若后续显式开启 output/content MLP 合并，两路目标角色不同，即使比例相同也分别匹配、恢复，不共用一份短序列。
+单流 block 通过原融合权重的行列切片，分别计算 attention 和 MLP。缓存命中且 MLP 比例为 0 时直接使用原融合 Linear。开启 output/content MLP 合并后，两路目标角色不同，即使比例相同也分别匹配、恢复。
 
 所有修改通过实例 patch 实现，参数对象、层号和 `state_dict` 键名保持原样。融合 Linear 的切片保留标准 PEFT LoRA A/B、scaling 及梯度，输出 affine bias 只加一次。支持常规 dense fp32/fp16/bf16、普通 PEFT LoRA 和 dense AutoWrappedLinear；FP8/量化融合权重、DoRA 等非线性适配变体会明确报错。
 
@@ -199,12 +240,12 @@ bash train.sh \
 ### 记录与性能口径
 
 - `infer_config.json`、`manifest.jsonl` 记录算法、两个比例及层选择；实现文件哈希参与实验身份。
-- `token_merge.json` 记录实际层号、各分支目标角色、图像/text 窗口、RoPE 与条件 KV 压缩策略及算法版本；两个比例都为零时没有 merging 报告。
+- `token_merge.json` 记录实际层号、分支角色、匹配方式、RoPE 与条件 KV 压缩策略。启用全局 DaTMe MLP 时应看到 `version=4`、`datme_ranking=global_per_role`、`datme_matching=global_spatial_nearest` 和 `window_size=null`。同时开启 attention 时，`attn_window_size=4` 仅用于 style 的 ToMeSD。旧版局部 DaTMe 的实验和续训目录请单独保留。两个比例都为零时没有 merging 报告。
 - `infer_state.json`、`timing.json` 用 `last_forward_attn_tokens` / `last_forward_mlp_tokens` 记录最后一次动态 DiT forward 的原始/实际数量；缓存命中时 attention 中的 output/content 数量应完全相同。`cached_condition_attn_tokens` 保留最近一次 prefill 的 text/style 原始/合并后数量，避免热缓存报告丢失条件压缩信息。KV 报告的 `bytes` 按实际短缓存张量统计。
 - profiler 将独立 attention 的匹配、merge/unmerge、RoPE 和核心计算计入 `attention_core_and_layout`，Q/K/V 与输出投影计入 `attention_projections`。独立 MLP 的匹配、merge/unmerge 和投影计入 `mlp_unfused`。
 - MLP=0 的热缓存路径保留单流融合投影，耗时计入原 fused 分类；条件 prefill 的拆分投影按对应分支计时。矩阵 FLOPs 分摊的分支估算不等于独立实测延迟。
 
-热缓存收益主要来自更短的条件 K/V 和更小的 KV 存储；content/output 的 Q/K/V、全部 MLP、VAE、归一化和残差仍保持完整，所以条件 token 减少比例不等于端到端降时比例。真实 4B GPU 加速和画质应使用上面的固定配置实测。
+DaTMe 的空间分数与两路全局分组构建时间计入首次动态前向的 `mlp_unfused`。跨层、跨步复用省下后续匹配，仍需逐层聚合和广播，单流融合投影也会拆开。content/output 的 Q/K/V、VAE、归一化和残差保持完整。真实 4B GPU 加速和画质应使用上面的固定配置实测。
 
 开启任一路 merging 且未指定推理 KV 模式时自动选择 `cached`，显式 `off` 会报错；两路都关闭时沿用原入口默认值，因此正式 baseline 必须像脚本一样显式指定 `--style-kv-mode cached`。本轮不与 token/layer pruning 叠加。`--plan-only` 校验参数、图片及实验身份，不加载模型；实际层号越界在 attach 时检查。
 
@@ -214,11 +255,11 @@ from patch_token_merge import attach_token_merge
 
 # 先加载原模型和同一组 LoRA；训练在 optimizer 创建前 attach。
 attach_style_kv_cache(pipe, mode="cached")  # 训练使用 isolated
-controller = attach_token_merge(pipe, algorithm="tomesd", ratio_mlp=0.0, ratio_attn=0.25, layers="all")
+controller = attach_token_merge(pipe, algorithm="datme", ratio_mlp=0.5, ratio_attn=0.5, layers="all")
 print(controller.config())
 ```
 
-本地检查使用真实小尺寸 FLUX block，不下载正式权重：`python -m unittest -v dev_tests.test_token_merge dev_tests.test_token_merge_attention dev_tests.test_inference_profile`。覆盖零比例旁路、text/style 独立预算、原始位置 RoPE、动态 Q/K/V 完整、条件 KV 缩短、缓存一致性、bf16、梯度检查点及标准 LoRA 保存/回载；这些 CPU 检查不代表真实 GPU 性能结果。
+本地有 `dev_tests/` 时可运行 `python -m unittest -v dev_tests.test_datme.SpatialDaTMe dev_tests.test_token_merge dev_tests.test_token_merge_attention dev_tests.test_inference_profile`。小尺寸 FLUX block 测试覆盖空间分组、跨层复用、缓存命中、bf16、梯度检查点与 LoRA，无法据此估算完整 4B 的 GPU 时延。
 
 
 ## 静态跳层的含义

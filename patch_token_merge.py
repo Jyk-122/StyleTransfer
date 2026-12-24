@@ -4,6 +4,8 @@ Local ToMeSD: one deterministic anchor per 2x2 cell, cosine matching restricted
 to a 4x4 tile, then a per-role global removal budget. ToMeSD+MLERP uses the same
 routing with maximum-norm aggregation. Local ToMA: greedy facility location
 inside 4x4 tiles and matrix merge/unmerge (assignment scale 1000).
+Spatial-only DaTMe: globally rank content and output separately using content
+saliency. Reuse each role's spatial nearest neighbors across MLPs and steps.
 Attention merging uses ToMeSD and each representative's original RoPE position.
 Attention merges text/style separately; output/content attention stays full length.
 Optional MLP merging still targets output/content. No new weights.
@@ -24,6 +26,8 @@ from token_merge_options import validate_token_merge_options, resolve_token_merg
 
 
 MLERP_EPS = 1e-6
+DATME_SCALE = 4
+DATME_DISTANCE_CHUNK_PAIRS = 1 << 20
 
 
 @dataclass(frozen=True)
@@ -42,6 +46,8 @@ class ImageGrid:
 class MergeLayout:
     text_tokens: int
     grids: tuple
+    # Per-forward snapshot for checkpoint replay (double-stream, single-stream).
+    mlp_plans: tuple = ()
 
 
 def _read_layout(img_ids, text_tokens):
@@ -264,6 +270,50 @@ def _text_geometry(count, device):
 
 
 @torch.no_grad()
+def datme_importance(latents, grid):
+    """Spatial high-pass magnitude on the packed VAE grid, [B, 1, H, W]."""
+    h, w = grid.height, grid.width
+    x = latents.float().transpose(1, 2).unflatten(2, (h, w))
+    coarse = F.interpolate(x, size=(max(1, h // DATME_SCALE), max(1, w // DATME_SCALE)), mode="area")
+    residual = x - F.interpolate(coarse, size=(h, w), mode="bilinear", align_corners=False)
+    return torch.linalg.vector_norm(residual, dim=1, keepdim=True)
+
+
+@torch.no_grad()
+def datme_groups(importance, ratio):
+    """Global assignment on one role's grid, with independent high-score tokens."""
+    batch, _, height, width = importance.shape
+    count = height * width
+    removed = int(ratio * count)
+    kept = count - removed
+    retained_ids = torch.arange(kept, device=importance.device).expand(batch, -1)
+    if not removed:
+        return retained_ids, kept
+
+    # Ascending score: sources, destinations, then floor(kept/2) singletons.
+    # Equal scores follow row-major order. Protected tokens cannot receive sources.
+    order = importance.flatten(1).argsort(dim=1, stable=True)
+    n_dst = kept - kept // 2
+    candidates = order[:, :removed + n_dst]
+    y = (candidates // width).float()
+    x = (candidates % width).float()
+    dst_y, dst_x = y[:, None, removed:], x[:, None, removed:]
+
+    # Bound scratch memory on large grids by splitting only the source axis.
+    # Every source still compares to every destination in the role. Squared
+    # distances preserve the Euclidean argmin without a square root.
+    chunk = max(1, DATME_DISTANCE_CHUNK_PAIRS // (batch * n_dst))
+    compact = torch.empty_like(order)
+    for start in range(0, removed, chunk):
+        end = min(start + chunk, removed)
+        dy = y[:, start:end, None] - dst_y
+        dx = x[:, start:end, None] - dst_x
+        compact[:, start:end] = dy.square_().addcmul_(dx, dx).argmin(dim=-1)
+    compact[:, removed:] = retained_ids
+    return torch.empty_like(order).scatter_(1, order, compact), kept
+
+
+@torch.no_grad()
 def tomesd_plan(x, groups, remove_count, *, mlerp=False):
     scores, sources, destinations = [], [], []
     metric = F.normalize(x.float(), dim=-1)
@@ -377,11 +427,13 @@ class TokenMerge:
         self.last_counts = {}
         self.last_attn_counts = {}
         self.cached_condition_counts = {}
+        self.uses_datme = config["algorithm"] == "datme" and config["ratio_mlp"] > 0
+        self.last_datme = {}
 
     def config(self):
         config = {**self.options, "selected_layers": self.selected_layers,
                   "tomesd_anchor": "top_left_per_2x2", "toma_assignment_scale": 1000.0,
-                  "pattern_reuse": False, "trainable_parameters": 0,
+                  "pattern_reuse": self.uses_datme, "trainable_parameters": 0,
                   "attention": "text_style_merged" if self.options["ratio_attn"] else "full",
                   "attention_rope": "representative_original_position" if self.options["ratio_attn"] else "full",
                   "text_window_size": 16, "text_anchor_stride": 4,
@@ -390,17 +442,77 @@ class TokenMerge:
                   "condition_kv": "merged" if self.options["ratio_attn"] else "full", "version": 3}
         if self.options["algorithm"] == "tomesd_mlerp":
             config.update(aggregation="mlerp_max_norm", mlerp_epsilon=MLERP_EPS, mlerp_near_zero="mean")
+        if self.options["algorithm"] == "datme":
+            config.update(mlp_algorithm="datme_spatial" if self.uses_datme else None,
+                          attn_algorithm="tomesd" if self.options["ratio_attn"] else None)
+        if self.uses_datme:
+            config.update(version=4, aggregation="mean", datme_scale=DATME_SCALE,
+                          datme_protected="floor(kept_per_role / 2)",
+                          datme_content="once_per_image", datme_output="once_per_image")
         return config
 
     def stats(self):
         return {**self.config(), "last_forward_mlp_tokens": dict(self.last_counts),
                 "last_forward_attn_tokens": dict(self.last_attn_counts),
+                **({"datme": dict(self.last_datme)} if self.uses_datme else {}),
                 "cached_condition_attn_tokens": dict(self.cached_condition_counts)}
 
+    def describe(self):
+        mlp = "datme_spatial" if self.uses_datme else self.options["algorithm"]
+        branches = []
+        if self.options["ratio_mlp"]:
+            branches.append(f'{mlp} targets {self.options["ratio_mlp"]:.2%} removal for output/content MLP')
+        if self.options["ratio_attn"]:
+            branches.append(f'tomesd targets {self.options["ratio_attn"]:.2%} removal for text/style attention')
+        return f'Token merging in {len(self.selected_layers)} layers. ' + " and ".join(branches) + "."
+
     @staticmethod
-    def _counts(count, plan):
-        return {"original": count, "processed": plan.output_count,
-                "removed_ratio": 1 - plan.output_count / count if count else 0.0}
+    def _counts(count, processed):
+        return {"original": count, "processed": processed,
+                "removed_ratio": 1 - processed / count if count else 0.0}
+
+    def _geometry(self, grid, ratio, device):
+        key = (grid.height, grid.width, ratio, str(device))
+        if key not in self.geometry:
+            self.geometry[key] = _tile_geometry(grid.height, grid.width, ratio, device)
+        return self.geometry[key]
+
+    @torch.no_grad()
+    def prepare_datme(self, layout, latents, state):
+        """Build both MLP assignments once per input, before latent projection."""
+        output, content, *style = layout.grids
+        ratio = self.options["ratio_mlp"]
+        report = state.setdefault("report", {"content_builds": 0, "output_builds": 0, "reused_forwards": 0})
+        clean = latents[:, content.start:content.start + content.count]
+        importance = datme_importance(clean, content)
+        content_idx, n_content = datme_groups(importance, ratio)
+        report["content_builds"] += 1
+        # SFT and inference use identical information. Resize the scores only,
+        # then rank and match on the output grid independently of content IDs.
+        output_scores = F.interpolate(importance, size=(output.height, output.width),
+                                      mode="bilinear", align_corners=False)
+        out_idx, n_out = datme_groups(output_scores, ratio)
+        report["output_builds"] += 1
+        report["last_output_source"] = "content"
+
+        # Disjoint ranges let both roles share one scatter/gather per layer.
+        # Only the indices and masses are reused. Features flow through autograd.
+        dynamic = HardPlan(torch.cat((out_idx, content_idx + n_out), dim=1), n_out + n_content)
+        counts = {"output": self._counts(output.count, n_out),
+                  "content": self._counts(content.count, n_content)}
+        parts = [(dynamic.input_count, dynamic)]
+        if style:
+            n_style = style[0].count
+            parts.append((n_style, IdentityPlan(n_style)))
+            counts["style"] = self._counts(n_style, n_style)
+        image = PackedPlan(parts) if style else dynamic
+        image.role_counts = counts
+        joint = image
+        if layout.text_tokens:
+            nt = layout.text_tokens
+            joint = PackedPlan([(nt, IdentityPlan(nt)), *parts])
+            joint.role_counts = {"text": self._counts(nt, nt), **counts}
+        return MergeLayout(layout.text_tokens, layout.grids, (image, joint))
 
     def text_plan(self, x):
         count = x.shape[1]
@@ -418,31 +530,36 @@ class TokenMerge:
         ratio = self.options[f"ratio_{branch}"]
         if not ratio:
             return IdentityPlan(x.shape[1])
+        if branch == "mlp" and layout.mlp_plans:
+            plan = layout.mlp_plans[int(with_text)]
+            if plan.input_count != x.shape[1]:
+                raise ValueError("DaTMe layout does not match the MLP input")
+            self.last_counts[layer] = plan.role_counts
+            return plan
         parts, counts = [], {}
         offset = layout.text_tokens if with_text else 0
         if offset:
             text_plan = self.text_plan(x[:, :offset]) if branch == "attn" else IdentityPlan(offset)
             parts.append((offset, text_plan))
-            counts["text"] = self._counts(offset, text_plan)
+            counts["text"] = self._counts(offset, text_plan.output_count)
         for grid in layout.grids:
             segment = x[:, offset + grid.start:offset + grid.start + grid.count]
             merge_role = grid.role == "style" if branch == "attn" else grid.role in ("output", "content")
             if not merge_role or int(ratio * grid.count) == 0:
                 plan = IdentityPlan(grid.count)
             else:
-                key = (grid.height, grid.width, ratio, str(x.device))
-                if key not in self.geometry:
-                    self.geometry[key] = _tile_geometry(grid.height, grid.width, ratio, x.device)
-                hard_groups, capacity, matrix_groups = self.geometry[key]
+                hard_groups, capacity, matrix_groups = self._geometry(grid, ratio, x.device)
                 remove = min(int(ratio * grid.count), capacity)
-                if self.options["algorithm"] in ("tomesd", "tomesd_mlerp"):
+                if branch == "attn" or self.options["algorithm"] in ("tomesd", "tomesd_mlerp"):
                     plan = (tomesd_plan(segment, hard_groups, remove,
                                         mlerp=self.options["algorithm"] == "tomesd_mlerp")
                             if remove else IdentityPlan(grid.count))
-                else:
+                elif self.options["algorithm"] == "toma":
                     plan = toma_plan(segment, matrix_groups)
+                else:
+                    raise ValueError("Spatial DaTMe requires a plan from the input latents")
             parts.append((grid.count, plan))
-            counts[grid.role] = self._counts(grid.count, plan)
+            counts[grid.role] = self._counts(grid.count, plan.output_count)
         plan = PackedPlan(parts)
         if plan.input_count != x.shape[1]:
             raise ValueError(f"Token merging layout does not match the {branch} input")
@@ -462,6 +579,9 @@ def _dit_forward(self, hidden_states, encoder_hidden_states=None, timestep=None,
     controller.last_attn_counts = {}
     kwargs = dict(joint_attention_kwargs or {})
     capture = kwargs.get("style_kv_capture") is not None
+    # The layout unit creates a fresh dict per input pair. Only the immutable
+    # layout reaches checkpointed blocks. Standalone DiT calls get fresh state.
+    state = kwargs.pop("token_merge_state", {})
     if capture:
         controller.cached_condition_counts = {}
     # Condition merging must also run during prefill, before the rotated K/V
@@ -469,7 +589,16 @@ def _dit_forward(self, hidden_states, encoder_hidden_states=None, timestep=None,
     if controller.options["ratio_attn"] or not capture:
         if controller.options["ratio_attn"] and hidden_states.shape[0] != 1:
             raise ValueError("Attention token merging currently supports batch size 1, as does text_style_kvcache")
-        layout = _read_layout(img_ids, encoder_hidden_states.shape[1])
+        if controller.uses_datme and not capture:
+            if "layout" not in state:
+                layout = _read_layout(img_ids, encoder_hidden_states.shape[1])
+                state["layout"] = controller.prepare_datme(layout, hidden_states, state)
+            else:
+                state["report"]["reused_forwards"] += 1
+            controller.last_datme = dict(state["report"])
+            layout = state["layout"]
+        else:
+            layout = _read_layout(img_ids, encoder_hidden_states.shape[1])
         kwargs["token_merge_layout"] = layout
     result = self._token_merge_original_forward(
         hidden_states, encoder_hidden_states=encoder_hidden_states, timestep=timestep,
@@ -504,7 +633,7 @@ def _double_attention_forward(self, hidden_states, encoder_hidden_states=None, a
     text_plan = (controller.text_plan(encoder_hidden_states) if encoder_hidden_states is not None
                  else IdentityPlan(0))
     if text_plan.input_count:
-        controller.last_attn_counts[layer]["text"] = controller._counts(text_plan.input_count, text_plan)
+        controller.last_attn_counts[layer]["text"] = controller._counts(text_plan.input_count, text_plan.output_count)
     joint_plan = PackedPlan([(text_plan.input_count, text_plan), (plan.input_count, plan)])
     rope = merged_rotary_emb(image_rotary_emb, joint_plan)
     if kwargs.get("style_tokens"):

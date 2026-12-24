@@ -15,6 +15,8 @@
 
 训练和推理均可用 `--kv-mode on` 开启新策略。第 0 步提取 content 的 K/V，第 1 步只计算 output。原有 `--style-kv-mode isolated` 和 `--style-kv-mode cached` 用法不变。
 
+**全局空间版 DaTMe**　[推理、耗时对照与 LoRA 续训脚本](README_PATCHES.md#datme)。训练和推理都从 content 提取一张空间重要性图。MLP 对 content 和 output 分别做全局排名、全局空间最近邻匹配，跨层、跨去噪步复用。attention 沿用 text/style ToMeSD。两路各减少 50% 时使用 `--token-merge-algorithm datme --token-merge-ratio-mlp 0.5 --token-merge-ratio-attn 0.5`。该实验使用 `--kv-mode off`，推理搭配 `--style-kv-mode cached`，训练搭配 `--style-kv-mode isolated`。
+
 ## Introduction
 
 Welcome to the magical world of Diffusion models! DiffSynth-Studio is an open-source Diffusion model engine developed and maintained by the [ModelScope Community](https://www.modelscope.cn/) team. We hope to foster technological innovation through framework construction, aggregate the power of the open-source community, and explore the rich capabilities of generative model technology!

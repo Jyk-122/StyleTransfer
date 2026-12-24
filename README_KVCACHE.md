@@ -50,7 +50,7 @@ bash train.sh --kv-mode on \
   --output_path "$RUN"
 ```
 
-`train.sh` 不传新开关时仍默认使用原有 `--style-kv-mode isolated`。直接使用 `accelerate launch examples/flux2/model_training/train.py` 时传 `--kv-mode on`、`--extra_inputs edit_image` 和原有 LoRA 训练参数即可。常规 SFT 随机抽取训练时间步，推理步数在生成时指定。
+本地 `train.sh` 默认传入 `--kv-mode on`。指定 KV 模式或传入 `--token-merge-*` 参数时，脚本会撤去这个默认值，启用 [token merging](README_PATCHES.md#datme) 的训练由 Python 入口自动选择 `isolated`。直接使用 `accelerate launch examples/flux2/model_training/train.py` 训练固定 KV 时传 `--kv-mode on`、`--extra_inputs edit_image` 和原有 LoRA 训练参数即可。常规 SFT 随机抽取训练时间步，推理步数在生成时指定。
 
 ### 两步推理与对照
 

@@ -381,9 +381,7 @@ if __name__ == "__main__":
         model.save_layer_prune_report(args.output_path)
         model.save_token_merge_report(args.output_path)
         if model.token_merge is not None:
-            print(f"Token merging: {args.token_merge_algorithm}, removed ratios "
-                  f"MLP={args.token_merge_ratio_mlp:g}, attention={args.token_merge_ratio_attn:g}, "
-                  f"{len(model.token_merge.selected_layers)} layers. Checkpoints retain the standard LoRA keys.", flush=True)
+            print(model.token_merge.describe(), "Checkpoints retain the standard LoRA keys.", flush=True)
         if model.token_prune is not None:
             path = Path(args.output_path) / "token_prune.json"
             path.parent.mkdir(parents=True, exist_ok=True)

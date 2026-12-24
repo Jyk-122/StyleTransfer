@@ -121,7 +121,7 @@ class JointConditionLayoutUnit(PipelineUnit):
         super().__init__(seperate_cfg=True,
                          input_params=("edit_latents", "edit_image_ids", "cfg_scale"),
                          input_params_posi=text_params, input_params_nega=text_params,
-                         output_params=("style_tokens", "condition_cache_key"))
+                         output_params=("style_tokens", "condition_cache_key", "token_merge_state"))
         self.controller = controller
 
     def process(self, pipe, edit_latents, edit_image_ids, cfg_scale, prompt_embeds, text_ids):
@@ -140,7 +140,11 @@ class JointConditionLayoutUnit(PipelineUnit):
             raise ValueError("Expected exactly two references in [content, style] order")
         key = (_tensor_digest(prompt_embeds, text_ids, edit_latents[:, -style:], edit_image_ids[:, -style:])
                if self.controller.mode == "cached" else None)
-        return {"style_tokens": style, "condition_cache_key": key}
+        outputs = {"style_tokens": style, "condition_cache_key": key}
+        if getattr(getattr(pipe.dit, "token_merge", None), "uses_datme", False):
+            # One request, even on a KV hit. Never store content/output routes in the style bank.
+            outputs["token_merge_state"] = {}
+        return outputs
 
 
 class StyleKVCache:
@@ -203,6 +207,9 @@ class StyleKVCache:
             # native DiT attention appends the cached [text, style] keys/values.
             prompt_embeds, text_ids = prompt_embeds[:, :0], text_ids[:, :0]
             joint_kwargs = None
+        # Forward the same per-image state to each dynamic call, never to prefill.
+        if kwargs.get("token_merge_state") is not None:
+            joint_kwargs = {**(joint_kwargs or {}), "token_merge_state": kwargs["token_merge_state"]}
         prediction = dit(
             hidden_states=torch.cat([latents, edit_latents], dim=1),
             encoder_hidden_states=prompt_embeds, timestep=model_timestep, guidance=guidance,
