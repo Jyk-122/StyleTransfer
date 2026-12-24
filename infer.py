@@ -69,7 +69,8 @@ def parser():
 def build_cases(args):
     reference_sizes = reference_size_settings(args)
     merging = validate_token_merge_options(args.token_merge_algorithm, args.token_merge_ratio_mlp,
-                                            args.token_merge_ratio_attn, args.token_merge_layers)
+                                            args.token_merge_ratio_attn, args.token_merge_layers,
+                                            args.token_merge_mlp_destination, args.token_merge_seed)
     style_kv_mode = args.style_kv_mode or ("cached" if args.layer_prune_scores or args.token_prune or merging else "off")
     settings = {key: getattr(args, key) for key in ("alpha", "seed", "steps", "cfg", "height", "width", "dtype", "device")}
     settings.update(model_path=str(args.model_path), lora_path=str(args.lora_path) if args.lora_path else None,
@@ -123,7 +124,8 @@ def save_outputs(output_dir, row, content, style, result, size):
 def main(argv=None):
     args = parser().parse_args(argv)
     merging = validate_token_merge_options(args.token_merge_algorithm, args.token_merge_ratio_mlp,
-                                            args.token_merge_ratio_attn, args.token_merge_layers)
+                                            args.token_merge_ratio_attn, args.token_merge_layers,
+                                            args.token_merge_mlp_destination, args.token_merge_seed)
     if args.visualize_datme and (args.token_merge_algorithm not in DATME_ALGORITHMS or not args.token_merge_ratio_mlp):
         raise ValueError("--visualize-datme requires datme or datme_coverage and --token-merge-ratio-mlp > 0")
     if (args.layer_prune_scores is None) != (args.target_params_b is None):
@@ -248,7 +250,8 @@ def main(argv=None):
         from patch_token_merge import attach_token_merge
         merge_controller = attach_token_merge(pipe, args.token_merge_algorithm,
                                               ratio_mlp=args.token_merge_ratio_mlp, ratio_attn=args.token_merge_ratio_attn,
-                                              layers=args.token_merge_layers)
+                                              layers=args.token_merge_layers, mlp_destination=args.token_merge_mlp_destination,
+                                              seed=args.token_merge_seed)
         write_json(args.output_dir / "token_merge.json", merge_controller.config())
         print(merge_controller.describe(), flush=True)
     if args.device.startswith("cuda"):

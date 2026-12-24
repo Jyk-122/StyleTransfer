@@ -7,17 +7,24 @@ import re
 
 DATME_ALGORITHMS = ("datme", "datme_coverage")
 TOKEN_MERGE_ALGORITHMS = ("tomesd", "toma", "tomesd_mlerp", *DATME_ALGORITHMS)
+MLP_DESTINATIONS = ("fixed", "cycle", "random")
 
 
 def add_token_merge_arguments(parser):
     parser.add_argument("--token-merge-algorithm", choices=TOKEN_MERGE_ALGORITHMS, default="tomesd",
                         help="MLP algorithm (default: tomesd). Both DaTMe variants use global content-guided "
-                             "ranking and nearest neighbors, reused across layers and timesteps. "
+                             "ranking and spatial nearest neighbors. "
                              "datme_coverage prioritizes one destination per eligible 2x2 cell. "
                              "With tomesd or either DaTMe variant, attention uses ToMeSD. "
                              "toma and tomesd_mlerp support MLP only.")
     parser.add_argument("--token-merge-ratio-mlp", type=float, default=0.0,
                         help="Fraction of output/content tokens REMOVED before MLP; 0 disables MLP merging.")
+    parser.add_argument("--token-merge-mlp-destination", choices=MLP_DESTINATIONS, default="fixed",
+                        help="MLP destinations for ToMeSD and DaTMe. fixed preserves previous experiments, "
+                             "cycle rotates shuffled candidates, random samples independently per block. "
+                             "Both dynamic modes refresh at each timestep. Attention is unchanged.")
+    parser.add_argument("--token-merge-seed", type=int, default=0,
+                        help="Seed for MLP destination selection, independent of the image noise seed.")
     parser.add_argument("--token-merge-ratio-attn", type=float, default=0.0,
                         help="Fraction of text/style tokens REMOVED separately before Q/K/V projection; "
                              "0 disables attention merging. Output/content attention tokens stay full length.")
@@ -42,11 +49,16 @@ def _layer_terms(layers):
     return terms
 
 
-def validate_token_merge_options(algorithm="tomesd", ratio_mlp=0.0, ratio_attn=0.0, layers="all"):
+def validate_token_merge_options(algorithm="tomesd", ratio_mlp=0.0, ratio_attn=0.0, layers="all",
+                                 mlp_destination="fixed", seed=0):
     terms = _layer_terms(layers)
     algorithm = algorithm or "tomesd"
     if algorithm not in TOKEN_MERGE_ALGORITHMS:
         raise ValueError(f"Token merging algorithm must be one of {', '.join(TOKEN_MERGE_ALGORITHMS)}")
+    if mlp_destination not in MLP_DESTINATIONS:
+        raise ValueError(f"--token-merge-mlp-destination must be one of {', '.join(MLP_DESTINATIONS)}")
+    if type(seed) is not int:
+        raise ValueError("--token-merge-seed must be an integer")
     for branch, ratio in (("mlp", ratio_mlp), ("attn", ratio_attn)):
         if (not isinstance(ratio, (int, float)) or isinstance(ratio, bool)
                 or not math.isfinite(ratio) or not 0 <= ratio < 1):
@@ -60,6 +72,10 @@ def validate_token_merge_options(algorithm="tomesd", ratio_mlp=0.0, ratio_attn=0
     config = {"algorithm": algorithm, "ratio_mlp": float(ratio_mlp), "ratio_attn": float(ratio_attn),
               "layers": ",".join(terms), "scope": "attn_mlp" if ratio_attn and ratio_mlp else "attn" if ratio_attn else "mlp",
               "mlp_roles": ["output", "content"], "attn_roles": ["text", "style"], "window_size": 4}
+    if ratio_mlp and mlp_destination != "fixed":
+        if algorithm == "toma":
+            raise ValueError("ToMA selects its own representatives and requires --token-merge-mlp-destination fixed")
+        config.update(mlp_destination=mlp_destination, destination_seed=seed)
     if algorithm in DATME_ALGORITHMS and ratio_mlp:
         config.update(window_size=None, attn_window_size=4 if ratio_attn else None,
                       datme_ranking="global_per_role", datme_matching="global_spatial_nearest",

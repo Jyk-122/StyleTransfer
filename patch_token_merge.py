@@ -1,12 +1,12 @@
 """Instance-local attention/MLP token merging for text_style_kvcache Klein.
 
-Local ToMeSD: one deterministic anchor per 2x2 cell, cosine matching restricted
+Local ToMeSD: one anchor per 2x2 cell, cosine matching restricted
 to a 4x4 tile, then a per-role global removal budget. ToMeSD+MLERP uses the same
 routing with maximum-norm aggregation. Local ToMA: greedy facility location
 inside 4x4 tiles and matrix merge/unmerge (assignment scale 1000).
 Spatial-only DaTMe: globally rank content and output separately using content
-saliency. Optionally spread destinations across 2x2 cells. Reuse each role's
-global spatial nearest neighbors across MLPs and steps.
+saliency. Optionally spread destinations across 2x2 cells. ToMeSD and DaTMe
+can reselect MLP destinations per block and timestep.
 Attention merging uses ToMeSD and each representative's original RoPE position.
 Attention merges text/style separately; output/content attention stays full length.
 Optional MLP merging still targets output/content. No new weights.
@@ -15,6 +15,7 @@ References and deliberate adaptations are documented in README_PATCHES.md.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from math import gcd
 from types import MethodType
 
 import torch
@@ -49,6 +50,8 @@ class MergeLayout:
     grids: tuple
     # Per-forward snapshot for checkpoint replay (double-stream, single-stream).
     mlp_plans: tuple = ()
+    # ToMeSD source/destination candidates indexed by role, then by tile shape.
+    mlp_tiles: tuple = ()
 
 
 def _read_layout(img_ids, text_tokens):
@@ -93,13 +96,17 @@ class IdentityPlan:
 
 
 class HardPlan:
-    def __init__(self, group, output_count, *, mlerp=False, representatives=None):
+    def __init__(self, group, output_count, *, mlerp=False, representatives=None, mass=None):
         self.group = group  # [batch, original N] -> short-sequence index
         self.representatives = representatives  # original destination/unmerged-source positions
         self.mlerp = mlerp
         self.input_count, self.output_count = group.shape[1], output_count
-        self.mass = torch.zeros(group.shape[0], output_count, device=group.device, dtype=torch.float32)
-        self.mass.scatter_add_(1, group, torch.ones_like(group, dtype=torch.float32))
+        self.mass = mass if mass is not None else self.group_mass(group, output_count)
+
+    @staticmethod
+    def group_mass(group, output_count):
+        mass = torch.zeros(group.shape[0], output_count, device=group.device, dtype=torch.float32)
+        return mass.scatter_add_(1, group, torch.ones_like(group, dtype=torch.float32))
 
     def merge(self, x):
         # Accumulate small groups in fp32, then restore the model dtype.
@@ -270,6 +277,39 @@ def _text_geometry(count, device):
     return groups, capacity
 
 
+def _cell_destinations(eligible, layers, policy, generator):
+    """One eligible pixel per nonempty 2x2 cell, [layers, batch, height * width]."""
+    batch, h, w = eligible.shape
+    mask = F.pad(eligible, (0, w % 2, 0, h % 2))
+    rows, cols = mask.shape[1] // 2, mask.shape[2] // 2
+    mask = mask.reshape(batch, rows, 2, cols, 2).transpose(2, 3).reshape(batch, rows * cols, 4)
+    draws = torch.rand((layers, *mask.shape), device=mask.device, generator=generator)
+    draws.masked_fill_(~mask, 2.)
+    if policy == "cycle":
+        # Each cell has k valid choices (1..4). Draw a new permutation every
+        # k selected blocks. Padding and protected positions always sort last.
+        k = mask.sum(-1).clamp_min_(1)
+        layer = torch.arange(layers, device=mask.device)[:, None, None]
+        rounds = draws.argsort(-1).gather(0, (layer // k).unsqueeze(-1).expand_as(draws))
+        choice = rounds.gather(-1, (layer % k).unsqueeze(-1))
+    else:
+        choice = draws.argmin(-1, keepdim=True)
+    winners = torch.zeros_like(draws, dtype=torch.bool).scatter_(-1, choice, True) & mask
+    winners = winners.reshape(layers, batch, rows, cols, 2, 2).transpose(3, 4)
+    return winners.reshape(layers, batch, rows * 2, cols * 2)[:, :, :h, :w].flatten(2)
+
+
+def _layer_tiles(groups, destinations):
+    """Partition each original 4x4 tile for every layer without changing its capacity."""
+    result = []
+    for src, dst in groups:
+        ids = torch.cat((src, dst), dim=1)
+        order = destinations[:, ids].long().argsort(dim=-1, stable=True)
+        tiles = ids.expand_as(order).gather(-1, order)
+        result.append(tiles.split((src.shape[1], dst.shape[1]), dim=-1))
+    return tuple(result)
+
+
 @torch.no_grad()
 def datme_importance(latents, grid):
     """Spatial high-pass magnitude on the packed VAE grid, [B, 1, H, W]."""
@@ -278,6 +318,15 @@ def datme_importance(latents, grid):
     coarse = F.interpolate(x, size=(max(1, h // DATME_SCALE), max(1, w // DATME_SCALE)), mode="area")
     residual = x - F.interpolate(coarse, size=(h, w), mode="bilinear", align_corners=False)
     return torch.linalg.vector_norm(residual, dim=1, keepdim=True)
+
+
+def _partition_datme(order, priority, n_dst):
+    """Keep the original global rank order within each role, including nearest-neighbor ties."""
+    count = priority.shape[1]
+    selected = priority.topk(n_dst, dim=1, sorted=False).indices
+    is_dst = torch.zeros_like(priority).scatter_(1, selected, 1)
+    partition = is_dst.argsort(dim=1, stable=True)
+    return torch.cat((order[:, :count].gather(1, partition), order[:, count:]), dim=1)
 
 
 def _datme_coverage_order(order, height, width, removed, n_dst, cell_size):
@@ -296,23 +345,82 @@ def _datme_coverage_order(order, height, width, removed, n_dst, cell_size):
     winner = best.gather(1, cells) == rank
     # Winners first, then global rank. This also covers as many distinct
     # cells as possible if n_dst is insufficient, without changing the budget.
-    priority = rank + winner * count
-    selected = priority.topk(n_dst, dim=1, sorted=False).indices
-    # Stable partition restores the original nearest-neighbor tie order.
-    # All tensors have fixed sizes, with no CPU reads of per-image counts.
-    is_dst = torch.zeros_like(candidates).scatter_(1, selected, 1)
-    partition = is_dst.argsort(dim=1, stable=True)
-    return torch.cat((candidates.gather(1, partition), order[:, count:]), dim=1)
+    return _partition_datme(order, rank + winner * count, n_dst)
+
+
+def _datme_layer_order(order, height, width, removed, n_dst, cell_size, layers, policy, generator):
+    """Reselect from the unprotected prefix. Keep global protection and exact per-role budgets."""
+    batch, count = order.shape
+    eligible = removed + n_dst
+    if policy == "cycle":
+        # Advance by a full destination budget in a shuffled list. Reshuffle
+        # when the starting offset repeats, even for ratios such as 50%.
+        period = eligible // gcd(eligible, n_dst)
+        draws = torch.rand(((layers + period - 1) // period, batch, eligible),
+                           generator=generator, device=order.device)
+        layer = torch.arange(layers, device=order.device)
+        priority = (draws.argsort(-1)[layer // period] + layer[:, None, None] * n_dst) % eligible
+    else:
+        priority = torch.rand((layers, batch, eligible), generator=generator, device=order.device).argsort(-1)
+    if cell_size is not None:
+        # Cell winners take precedence. Global priority breaks budget ties
+        # and fills slots left over by completely protected cells.
+        ids = order[:, :eligible]
+        mask = torch.zeros_like(order, dtype=torch.bool).scatter_(1, ids, True)
+        winners = _cell_destinations(mask.reshape(batch, height, width), layers, policy, generator)
+        priority += winners.gather(2, ids.expand(layers, -1, -1)) * eligible
+    expanded = order.expand(layers, -1, -1).reshape(layers * batch, count)
+    return _partition_datme(expanded, priority.flatten(0, 1), n_dst)
+
+
+def _datme_nearest_grid(order, h, w, removed, n_dst):
+    """Exact spatial nearest neighbor in two 1-D passes for large batches of layer plans.
+
+    Minimize (dx² + dy²) * n_dst + destination_rank. The low-order rank
+    preserves argmin tie order. The first pass minimizes over x in each
+    row, then the second minimizes those costs over y.
+    """
+    def costs(n):
+        coord = torch.arange(n, device=order.device, dtype=torch.int32)
+        return (coord[:, None] - coord[None, :]).square() * n_dst
+
+    dx, dy = costs(w), costs(h)
+    rank = torch.arange(n_dst, device=order.device, dtype=torch.int32)
+    chunk = DATME_DISTANCE_CHUNK_PAIRS // (h * w * max(h, w))
+    results = []
+    for ids in order.split(chunk):
+        grid = ids.new_full(ids.shape, (h*h + w*w) * n_dst, dtype=torch.int32)
+        grid.scatter_(1, ids[:, removed:removed + n_dst], rank.expand(len(ids), -1))
+        row = (grid.view(-1, h, 1, w) + dx).amin(-1)
+        nearest = (row[:, None] + dy[:, :, None]).amin(2)
+        results.append(nearest.flatten(1).gather(1, ids[:, :removed]) % n_dst)
+    return torch.cat(results)
+
+
+def _datme_nearest_pairs(candidates, width, removed, n_dst):
+    """Bound temporary memory while comparing each source to all destinations."""
+    y = (candidates // width).float()
+    x = (candidates % width).float()
+    dst_y, dst_x = y[:, None, removed:], x[:, None, removed:]
+    chunk = max(1, DATME_DISTANCE_CHUNK_PAIRS // (candidates.shape[0] * n_dst))
+    nearest = torch.empty_like(candidates[:, :removed])
+    for start in range(0, removed, chunk):
+        end = min(start + chunk, removed)
+        dy = y[:, start:end, None] - dst_y
+        dx = x[:, start:end, None] - dst_x
+        nearest[:, start:end] = dy.square_().addcmul_(dx, dx).argmin(dim=-1)
+    return nearest
 
 
 @torch.no_grad()
-def datme_groups(importance, ratio, *, destination_cell_size=None, capture=None):
-    """Global assignment on one role's grid, with independent high-score tokens."""
+def datme_groups(importance, ratio, *, destination_cell_size=None, capture=None,
+                 policy="fixed", layers=1, generator=None):
+    """Return [layers * batch, tokens] global assignments for one role's grid."""
     batch, _, height, width = importance.shape
     count = height * width
     removed = int(ratio * count)
     kept = count - removed
-    retained_ids = torch.arange(kept, device=importance.device).expand(batch, -1)
+    retained_ids = torch.arange(kept, device=importance.device).expand(layers * batch, -1)
     if not removed:
         if capture is not None:
             capture.update(importance=importance, group=retained_ids,
@@ -323,23 +431,20 @@ def datme_groups(importance, ratio, *, destination_cell_size=None, capture=None)
     # Equal scores follow row-major order. Protected tokens cannot receive sources.
     order = importance.flatten(1).argsort(dim=1, stable=True)
     n_dst = kept - kept // 2
-    if destination_cell_size is not None:
+    if policy != "fixed":
+        order = _datme_layer_order(order, height, width, removed, n_dst, destination_cell_size,
+                                   layers, policy, generator)
+    elif destination_cell_size is not None:
         order = _datme_coverage_order(order, height, width, removed, n_dst, destination_cell_size)
-    candidates = order[:, :removed + n_dst]
-    y = (candidates // width).float()
-    x = (candidates % width).float()
-    dst_y, dst_x = y[:, None, removed:], x[:, None, removed:]
-
-    # Bound scratch memory on large grids by splitting only the source axis.
-    # Every source still compares to every destination in the role. Squared
-    # distances preserve the Euclidean argmin without a square root.
-    chunk = max(1, DATME_DISTANCE_CHUNK_PAIRS // (batch * n_dst))
+    # Use the grid method only when it reduces work, fits the scratch budget,
+    # and even the sentinel plus both squared distances fits in int32.
     compact = torch.empty_like(order)
-    for start in range(0, removed, chunk):
-        end = min(start + chunk, removed)
-        dy = y[:, start:end, None] - dst_y
-        dx = x[:, start:end, None] - dst_x
-        compact[:, start:end] = dy.square_().addcmul_(dx, dx).argmin(dim=-1)
+    if (layers > 1 and count * (height + width) < removed * n_dst
+            and count * max(height, width) <= DATME_DISTANCE_CHUNK_PAIRS
+            and 2 * (height**2 + width**2) * n_dst < 2**31):
+        compact[:, :removed] = _datme_nearest_grid(order, height, width, removed, n_dst)
+    else:
+        compact[:, :removed] = _datme_nearest_pairs(order[:, :removed + n_dst], width, removed, n_dst)
     compact[:, removed:] = retained_ids
     group = torch.empty_like(order).scatter_(1, order, compact)
     if capture is not None:
@@ -465,6 +570,9 @@ class TokenMerge:
         self.last_attn_counts = {}
         self.cached_condition_counts = {}
         self.uses_datme = config["algorithm"] in DATME_ALGORITHMS and config["ratio_mlp"] > 0
+        self.destination = config.get("mlp_destination", "fixed")
+        self.per_layer = self.destination != "fixed"
+        self.layer_index = {name: i for i, name in enumerate(selected_layers)}
         self.mlp_algorithm = "datme_spatial" if config["algorithm"] == "datme" else config["algorithm"]
         self.last_datme = {}
         self.datme_capture = None
@@ -472,7 +580,7 @@ class TokenMerge:
     def config(self):
         config = {**self.options, "selected_layers": self.selected_layers,
                   "tomesd_anchor": "top_left_per_2x2", "toma_assignment_scale": 1000.0,
-                  "pattern_reuse": self.uses_datme, "trainable_parameters": 0,
+                  "pattern_reuse": self.uses_datme and not self.per_layer, "trainable_parameters": 0,
                   "attention": "text_style_merged" if self.options["ratio_attn"] else "full",
                   "attention_rope": "representative_original_position" if self.options["ratio_attn"] else "full",
                   "text_window_size": 16, "text_anchor_stride": 4,
@@ -488,6 +596,14 @@ class TokenMerge:
             config.update(version=4, aggregation="mean", datme_scale=DATME_SCALE,
                           datme_protected="floor(kept_per_role / 2)",
                           datme_content="once_per_image", datme_output="once_per_image")
+        if self.per_layer:
+            config.update(version=5, mlp_destination_refresh="per_selected_layer_and_timestep",
+                          attn_anchor="top_left_per_2x2" if self.options["ratio_attn"] else None)
+            if self.uses_datme:
+                config.update(datme_importance="once_per_image", datme_content="per_layer_and_timestep",
+                              datme_output="per_layer_and_timestep")
+            else:
+                config["tomesd_anchor"] = f"{self.destination}_per_2x2"
         return config
 
     def stats(self):
@@ -500,6 +616,8 @@ class TokenMerge:
         branches = []
         if self.options["ratio_mlp"]:
             branches.append(f'{self.mlp_algorithm} targets {self.options["ratio_mlp"]:.2%} removal for output/content MLP')
+            if self.per_layer:
+                branches[-1] += f' ({self.destination} destinations per layer and timestep, seed {self.options["destination_seed"]})'
         if self.options["ratio_attn"]:
             branches.append(f'tomesd targets {self.options["ratio_attn"]:.2%} removal for text/style attention')
         return f'Token merging in {len(self.selected_layers)} layers. ' + " and ".join(branches) + "."
@@ -515,31 +633,66 @@ class TokenMerge:
             self.geometry[key] = _tile_geometry(grid.height, grid.width, ratio, device)
         return self.geometry[key]
 
+    def destination_generator(self, device, timestep):
+        # Key by model time, not call count: SFT, cold/warm inference and
+        # checkpoint replay must agree. This generator never touches noise RNG.
+        time_key = round(float(timestep) * 1_000_000)
+        seed = (self.options["destination_seed"] * 1_000_003 + time_key) % (1 << 63)
+        return torch.Generator(device=device).manual_seed(seed)
+
     @torch.no_grad()
-    def prepare_datme(self, layout, latents, state):
-        """Build both MLP assignments once per input, before latent projection."""
-        output, content, *style = layout.grids
+    def prepare_tomesd(self, layout, device, generator):
+        """Prepare only the geometry. Cosine matching still sees each MLP's current features."""
+        tiles = []
+        for grid in layout.grids[:2]:
+            groups, _, _ = self._geometry(grid, self.options["ratio_mlp"], device)
+            eligible = torch.ones((1, grid.height, grid.width), device=device, dtype=torch.bool)
+            dst = _cell_destinations(eligible, len(self.selected_layers), self.destination, generator)
+            tiles.append(_layer_tiles(groups, dst[:, 0]))
+        return MergeLayout(layout.text_tokens, layout.grids, mlp_tiles=tuple(tiles))
+
+    @torch.no_grad()
+    def prepare_datme(self, layout, latents, state, generator=None):
+        """Compute saliency once per image. Batch all selected layers' routes at each new timestep."""
+        output, content = layout.grids[:2]
         ratio = self.options["ratio_mlp"]
         report = state.setdefault("report", {"content_builds": 0, "output_builds": 0, "reused_forwards": 0})
-        clean = latents[:, content.start:content.start + content.count]
-        importance = datme_importance(clean, content)
+        if "importance" not in state:
+            clean = latents[:, content.start:content.start + content.count]
+            importance = datme_importance(clean, content)
+            output_scores = F.interpolate(importance, size=(output.height, output.width),
+                                          mode="bilinear", align_corners=False)
+            state["importance"] = (importance, output_scores)
+        importance, output_scores = state["importance"]
         capture = self.datme_capture
-        cell_size = self.options.get("datme_destination_cell_size")
-        content_idx, n_content = datme_groups(importance, ratio, destination_cell_size=cell_size,
+        if self.per_layer and capture is not None:
+            snapshot = {"content": {}, "output": {}}
+            if "snapshots" not in capture:
+                capture.update(snapshot, snapshots=[], layers=self.selected_layers, policy=self.destination)
+            capture["snapshots"].append(snapshot)
+            capture = snapshot
+        layers = len(self.selected_layers) if self.per_layer else 1
+        selection = dict(destination_cell_size=self.options.get("datme_destination_cell_size"),
+                         policy=self.destination, layers=layers, generator=generator)
+        content_idx, n_content = datme_groups(importance, ratio, **selection,
                                               capture=capture["content"] if capture else None)
-        report["content_builds"] += 1
-        # SFT and inference use identical information. Resize the scores only,
-        # then rank and match on the output grid independently of content IDs.
-        output_scores = F.interpolate(importance, size=(output.height, output.width),
-                                      mode="bilinear", align_corners=False)
-        out_idx, n_out = datme_groups(output_scores, ratio, destination_cell_size=cell_size,
+        out_idx, n_out = datme_groups(output_scores, ratio, **selection,
                                      capture=capture["output"] if capture else None)
-        report["output_builds"] += 1
+        report["content_builds"] += layers
+        report["output_builds"] += layers
         report["last_output_source"] = "content"
 
-        # Disjoint ranges let both roles share one scatter/gather per layer.
-        # Only the indices and masses are reused. Features flow through autograd.
-        dynamic = HardPlan(torch.cat((out_idx, content_idx + n_out), dim=1), n_out + n_content)
+        # Disjoint role ranges allow one scatter/gather per MLP. Compute group
+        # sizes in one batch, then give each block immutable views of its own rows.
+        groups = torch.cat((out_idx, content_idx + n_out), dim=1)
+        mass = HardPlan.group_mass(groups, n_out + n_content)
+        plans = tuple(self._datme_plans(layout, g, m, n_content, n_out)
+                      for g, m in zip(groups.chunk(layers), mass.chunk(layers)))
+        return MergeLayout(layout.text_tokens, layout.grids, plans if self.per_layer else plans[0])
+
+    def _datme_plans(self, layout, group, mass, n_content, n_out):
+        output, content, *style = layout.grids
+        dynamic = HardPlan(group, n_out + n_content, mass=mass)
         counts = {"output": self._counts(output.count, n_out),
                   "content": self._counts(content.count, n_content)}
         parts = [(dynamic.input_count, dynamic)]
@@ -554,7 +707,7 @@ class TokenMerge:
             nt = layout.text_tokens
             joint = PackedPlan([(nt, IdentityPlan(nt)), *parts])
             joint.role_counts = {"text": self._counts(nt, nt), **counts}
-        return MergeLayout(layout.text_tokens, layout.grids, (image, joint))
+        return image, joint
 
     def text_plan(self, x):
         count = x.shape[1]
@@ -573,7 +726,8 @@ class TokenMerge:
         if not ratio:
             return IdentityPlan(x.shape[1])
         if branch == "mlp" and layout.mlp_plans:
-            plan = layout.mlp_plans[int(with_text)]
+            plans = layout.mlp_plans[self.layer_index[layer]] if self.per_layer else layout.mlp_plans
+            plan = plans[int(with_text)]
             if plan.input_count != x.shape[1]:
                 raise ValueError("DaTMe layout does not match the MLP input")
             self.last_counts[layer] = plan.role_counts
@@ -584,13 +738,16 @@ class TokenMerge:
             text_plan = self.text_plan(x[:, :offset]) if branch == "attn" else IdentityPlan(offset)
             parts.append((offset, text_plan))
             counts["text"] = self._counts(offset, text_plan.output_count)
-        for grid in layout.grids:
+        for i, grid in enumerate(layout.grids):
             segment = x[:, offset + grid.start:offset + grid.start + grid.count]
             merge_role = grid.role == "style" if branch == "attn" else grid.role in ("output", "content")
             if not merge_role or int(ratio * grid.count) == 0:
                 plan = IdentityPlan(grid.count)
             else:
                 hard_groups, capacity, matrix_groups = self._geometry(grid, ratio, x.device)
+                if branch == "mlp" and layout.mlp_tiles:
+                    index = self.layer_index[layer]
+                    hard_groups = [(src[index], dst[index]) for src, dst in layout.mlp_tiles[i]]
                 remove = min(int(ratio * grid.count), capacity)
                 if branch == "attn" or self.options["algorithm"] in ("tomesd", "tomesd_mlerp"):
                     plan = (tomesd_plan(segment, hard_groups, remove,
@@ -631,7 +788,18 @@ def _dit_forward(self, hidden_states, encoder_hidden_states=None, timestep=None,
     if controller.options["ratio_attn"] or not capture:
         if controller.options["ratio_attn"] and hidden_states.shape[0] != 1:
             raise ValueError("Attention token merging currently supports batch size 1, as does text_style_kvcache")
-        if controller.uses_datme and not capture:
+        if controller.per_layer and not capture:
+            if "input_layout" not in state:
+                state["input_layout"] = _read_layout(img_ids, encoder_hidden_states.shape[1])
+            layout = state["input_layout"]
+            step_time = state.get("model_timestep", timestep)
+            generator = controller.destination_generator(hidden_states.device, step_time)
+            if controller.uses_datme:
+                layout = controller.prepare_datme(layout, hidden_states, state, generator)
+                controller.last_datme = dict(state["report"])
+            else:
+                layout = controller.prepare_tomesd(layout, hidden_states.device, generator)
+        elif controller.uses_datme and not capture:
             if "layout" not in state:
                 layout = _read_layout(img_ids, encoder_hidden_states.shape[1])
                 state["layout"] = controller.prepare_datme(layout, hidden_states, state)
@@ -780,7 +948,8 @@ def _single_forward(self, hidden_states, attention_mask=None, image_rotary_emb=N
     return attn_plan.unmerge(self._token_merge_attention_output(output)) + self._token_merge_mlp(hidden_states, mlp_plan)
 
 
-def attach_token_merge(model, algorithm="tomesd", ratio_mlp=0.0, ratio_attn=0.0, layers="all"):
+def attach_token_merge(model, algorithm="tomesd", ratio_mlp=0.0, ratio_attn=0.0, layers="all",
+                       *, mlp_destination="fixed", seed=0):
     """Attach after KV isolation and LoRA loading, before optimizer/profiling.
 
     model can be a pipeline or its DiT. Default covers all double/single blocks.
@@ -788,7 +957,7 @@ def attach_token_merge(model, algorithm="tomesd", ratio_mlp=0.0, ratio_attn=0.0,
     Attention targets text/style; optional MLP merging targets output/content.
     Compare fresh model instances; geometry/route state is not part of the checkpoint.
     """
-    config = validate_token_merge_options(algorithm, ratio_mlp, ratio_attn, layers)
+    config = validate_token_merge_options(algorithm, ratio_mlp, ratio_attn, layers, mlp_destination, seed)
     if config is None:
         return None
     dit = getattr(model, "dit", model)

@@ -56,6 +56,29 @@ def diagnostic_maps(capture):
     return maps, stats
 
 
+def _assignment_changes(snapshots, role):
+    """Compare the actual sets of group members, independent of compact IDs and representative choice."""
+    groups = np.concatenate([s[role]["group"].detach().cpu().numpy() for s in snapshots])
+    destinations = np.concatenate([s[role]["destinations"].detach().cpu().numpy() for s in snapshots])
+    changes, replacements = [], []
+    for i in range(1, len(groups)):
+        prev, curr = groups[i-1], groups[i]
+        # A token's membership is unchanged iff the old and new groups are
+        # both the size of their intersection. No dense N x N matrix needed.
+        pairs = prev * len(curr) + curr
+        _, inverse, count = np.unique(pairs, return_inverse=True, return_counts=True)
+        intersection = count[inverse]
+        changed = (np.bincount(prev)[prev] != intersection) | (np.bincount(curr)[curr] != intersection)
+        changes.append(changed.mean())
+        if destinations.shape[1]:
+            replacements.append((~np.isin(destinations[i], destinations[i-1])).mean())
+    return {
+        "assignments": len(groups),
+        "mean_destination_replaced": float(np.mean(replacements)) if replacements else None,
+        "mean_group_membership_changed": float(np.mean(changes)) if changes else None,
+    }
+
+
 def _ramp(values, palette):
     colors = np.asarray([ImageColor.getrgb(color) for color in palette])
     stops = np.linspace(0, 1, len(colors))
@@ -88,7 +111,7 @@ def _font(size, bold=False):
         return ImageFont.load_default()
 
 
-def _overview(directory, images, maps, stats, lo, hi, steps, ratio_mlp, ratio_attn, algorithm):
+def _overview(directory, images, maps, stats, lo, hi, steps, ratio_mlp, ratio_attn, algorithm, selection):
     """Two aligned rows with the same scales, even when their token grids differ."""
     width = MARGIN * 2 + 5 * CELL + 4 * GAP
     columns = [MARGIN + i * (CELL + GAP) for i in range(5)]
@@ -100,6 +123,8 @@ def _overview(directory, images, maps, stats, lo, hi, steps, ratio_mlp, ratio_at
     title, heading, small, tick = _font(29, True), _font(20, True), _font(16), _font(14)
     draw.rectangle((0, 0, width, 74), fill=ink)
     variant = "DaTMe 2x2 coverage" if algorithm == "datme_coverage" else "DaTMe"
+    if selection:
+        variant += f'   /   {selection["policy"]}   /   step 1, {selection["overview_layer"]}'
     draw.text((MARGIN, 18), f"{variant}   /   {directory.name}", fill="white", font=title)
     label = f"MLP {ratio_mlp:.1%}     /     Attention {ratio_attn:.1%}     /     {steps} steps"
     draw.text((width - MARGIN, 36), label, fill="#D4E3FA", font=heading, anchor="rm")
@@ -158,5 +183,12 @@ def save_datme_visualization(directory, capture, content, result, *, steps, rati
     # Reproduce the model's center crop, including its automatic size mode.
     spec = {"width": stats["content"]["width"] * 16, "height": stats["content"]["height"] * 16}
     images = {"content": prepare_reference_image(content, spec), "output": result}
-    _overview(directory, images, colored, stats, lo, hi, steps, ratio_mlp, ratio_attn, algorithm)
-    write_json(directory / "stats.json", {"algorithm": algorithm, "importance_range": [lo, hi], **stats})
+    report = {"algorithm": algorithm, "importance_range": [lo, hi], **stats}
+    if "snapshots" in capture:
+        report["selection"] = {
+            "policy": capture["policy"], "overview_step": 1, "overview_layer": capture["layers"][0],
+            "layers": capture["layers"],
+            **{role: _assignment_changes(capture["snapshots"], role) for role in ROLES},
+        }
+    _overview(directory, images, colored, stats, lo, hi, steps, ratio_mlp, ratio_attn, algorithm, report.get("selection"))
+    write_json(directory / "stats.json", report)

@@ -78,8 +78,10 @@ class _DiTComputeTimer:
 
         merge = getattr(self.dit, "token_merge", None)
         if getattr(merge, "uses_datme", False):
-            # Spatial matching is shared across blocks, outside their FFN timers.
+            # Spatial matching is prepared outside the individual FFN timers.
             stack.enter_context(_wrap_method(merge, "prepare_datme", partial(self.measure, "mlp", 0.0)))
+        elif getattr(merge, "per_layer", False):
+            stack.enter_context(_wrap_method(merge, "prepare_tomesd", partial(self.measure, "mlp", 0.0)))
         for block in doubles:
             attn = block.attn
             wrap(attn, "attention")

@@ -15,9 +15,9 @@
 
 训练和推理均可用 `--kv-mode on` 开启新策略。第 0 步提取 content 的 K/V，第 1 步只计算 output。原有 `--style-kv-mode isolated` 和 `--style-kv-mode cached` 用法不变。
 
-**DaTMe 原版与空间覆盖版**　[推理、耗时对照与 LoRA 续训脚本](README_PATCHES.md#datme)。原版使用 `--token-merge-algorithm datme`，空间覆盖版使用 `--token-merge-algorithm datme_coverage`，优先为每个含非保护 token 的 2×2 单元分配一个 Destination。两版都从 content 提取空间重要性图，分别在 content 和 output 上做全局空间最近邻匹配，跨层、跨步复用。attention 沿用 text/style ToMeSD。
+**ToMeSD 与 DaTMe 逐层选择 MLP Destination**　[推理、耗时对照与 LoRA 续训脚本](README_PATCHES.md#mlp-destinations)。训练和推理加 `--token-merge-mlp-destination cycle --token-merge-seed 0` 即可在每个去噪步打乱候选，逐层轮换。用 `random` 对照逐层独立随机抽样，省略参数或写 `fixed` 可复现旧策略。
 
-复现 50% 对照时，两版都加 `--token-merge-ratio-mlp 0.5 --token-merge-ratio-attn 0.5 --kv-mode off`。推理搭配 `--style-kv-mode cached`，训练搭配 `--style-kv-mode isolated`。
+用 `--token-merge-algorithm` 选择 `tomesd`（2×2 选点，4×4 内特征匹配）、`datme`（保护 content 高分位置，全局空间最近邻）或 `datme_coverage`（额外约束 2×2 覆盖）。50% 实验统一加 `--token-merge-ratio-mlp 0.5 --token-merge-ratio-attn 0.5 --kv-mode off`。推理搭配 `--style-kv-mode cached`，训练搭配 `--style-kv-mode isolated`。Attention 只合并 text/style。
 
 推理加 `--visualize-datme` 可导出 [DaTMe 可视化诊断](README_PATCHES.md#datme-visualization)。打开输出目录下的 `datme/out_0_0/overview.png`，对照原图、生成结果和两路的空间重要性、角色、合并组大小与匹配距离。
 

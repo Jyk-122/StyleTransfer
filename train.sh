@@ -7,6 +7,9 @@
 #   --output_path ./models/style_transfer/datme_global_m050_a050
 # To spread MLP destinations across 2x2 cells with the same budget, use
 # --token-merge-algorithm datme_coverage and a separate --output_path.
+# For tomesd, datme or datme_coverage, add --token-merge-mlp-destination cycle
+# --token-merge-seed 0 to refresh MLP destinations per layer and timestep.
+# Use random for independent draws or fixed (default) for previous experiments.
 # ToMeSD text/style attention merging, after validating training-free quality/speed:
 # bash train.sh --lora_checkpoint /path/to/style_lora.safetensors \
 #   --token-merge-algorithm tomesd --token-merge-ratio-mlp 0.0 --token-merge-ratio-attn 0.25 \

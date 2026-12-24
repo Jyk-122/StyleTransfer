@@ -141,7 +141,8 @@ class JointConditionLayoutUnit(PipelineUnit):
         key = (_tensor_digest(prompt_embeds, text_ids, edit_latents[:, -style:], edit_image_ids[:, -style:])
                if self.controller.mode == "cached" else None)
         outputs = {"style_tokens": style, "condition_cache_key": key}
-        if getattr(getattr(pipe.dit, "token_merge", None), "uses_datme", False):
+        merge = getattr(pipe.dit, "token_merge", None)
+        if getattr(merge, "uses_datme", False) or getattr(merge, "per_layer", False):
             # One request, even on a KV hit. Never store content/output routes in the style bank.
             outputs["token_merge_state"] = {}
         return outputs
@@ -209,6 +210,9 @@ class StyleKVCache:
             joint_kwargs = None
         # Forward the same per-image state to each dynamic call, never to prefill.
         if kwargs.get("token_merge_state") is not None:
+            if self.mode == "cached":
+                # The cache lookup already read this scalar from the device.
+                kwargs["token_merge_state"]["model_timestep"] = key[0][0]
             joint_kwargs = {**(joint_kwargs or {}), "token_merge_state": kwargs["token_merge_state"]}
         prediction = dit(
             hidden_states=torch.cat([latents, edit_latents], dim=1),
