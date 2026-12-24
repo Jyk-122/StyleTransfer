@@ -38,12 +38,17 @@ def diagnostic_maps(capture):
     nearest = dst[group[src]]
     distance = np.zeros(h * w, dtype=np.float32)
     distance[src] = np.hypot(src // w - nearest // w, src % w - nearest % w)
+    # Count actual coverage for both variants, including partial edge cells.
+    cell = (np.arange(h)[:, None] // 2) * ((w + 1) // 2) + np.arange(w)[None, :] // 2
+    cell = cell.ravel()
     maps = {"importance": score, "roles": roles.reshape(h, w),
             "group_size": sizes.reshape(h, w), "distance": distance.reshape(h, w)}
     stats = {
         "height": h, "width": w, "tokens": h * w, "kept": len(mass),
         "sources": len(src), "destinations": len(dst), "protected": h * w - len(src) - len(dst),
         "active_destinations": int((mass[:len(dst)] > 1).sum()),
+        "eligible_cells_2x2": int(np.unique(cell[roles != 2]).size),
+        "covered_cells_2x2": int(np.unique(cell[dst]).size),
         "max_group_size": int(sizes.max()), "fraction_tokens_in_groups_ge_8": float((sizes >= 8).mean()),
         "source_distance_p95": float(np.percentile(distance[src], 95)) if len(src) else 0.0,
         "source_distance_max": float(distance.max()),
@@ -83,7 +88,7 @@ def _font(size, bold=False):
         return ImageFont.load_default()
 
 
-def _overview(directory, images, maps, stats, lo, hi, steps, ratio_mlp, ratio_attn):
+def _overview(directory, images, maps, stats, lo, hi, steps, ratio_mlp, ratio_attn, algorithm):
     """Two aligned rows with the same scales, even when their token grids differ."""
     width = MARGIN * 2 + 5 * CELL + 4 * GAP
     columns = [MARGIN + i * (CELL + GAP) for i in range(5)]
@@ -94,7 +99,8 @@ def _overview(directory, images, maps, stats, lo, hi, steps, ratio_mlp, ratio_at
     ink, muted = "#142741", "#425977"
     title, heading, small, tick = _font(29, True), _font(20, True), _font(16), _font(14)
     draw.rectangle((0, 0, width, 74), fill=ink)
-    draw.text((MARGIN, 18), f"DaTMe   /   {directory.name}", fill="white", font=title)
+    variant = "DaTMe 2x2 coverage" if algorithm == "datme_coverage" else "DaTMe"
+    draw.text((MARGIN, 18), f"{variant}   /   {directory.name}", fill="white", font=title)
     label = f"MLP {ratio_mlp:.1%}     /     Attention {ratio_attn:.1%}     /     {steps} steps"
     draw.text((width - MARGIN, 36), label, fill="#D4E3FA", font=heading, anchor="rm")
     for x, name in zip(columns, ("Image", "Spatial importance", "Token role", "Group size", "Match distance")):
@@ -125,7 +131,8 @@ def _overview(directory, images, maps, stats, lo, hi, steps, ratio_mlp, ratio_at
         captions = (
             f'{role.title()}    /    {s["width"]} x {s["height"]} grid',
             f'{s["tokens"]:,} tokens    /    {s["kept"]:,} kept',
-            f'{s["active_destinations"]:,} of {s["destinations"]:,} destinations used',
+            f'Dst used {s["active_destinations"]}/{s["destinations"]}    /    '
+            f'2x2 covered {s["covered_cells_2x2"]}/{s["eligible_cells_2x2"]}',
             f'Max {s["max_group_size"]}    /    {s["fraction_tokens_in_groups_ge_8"]:.1%} of tokens in groups >= 8',
             f'Sources    /    P95 {s["source_distance_p95"]:.2f}    /    Max {s["source_distance_max"]:.2f} tokens',
         )
@@ -135,7 +142,7 @@ def _overview(directory, images, maps, stats, lo, hi, steps, ratio_mlp, ratio_at
     canvas.save(directory / "overview.png")
 
 
-def save_datme_visualization(directory, capture, content, result, *, steps, ratio_mlp, ratio_attn):
+def save_datme_visualization(directory, capture, content, result, *, steps, ratio_mlp, ratio_attn, algorithm="datme"):
     directory.mkdir(parents=True, exist_ok=True)
     maps, stats = {}, {}
     for role in ROLES:
@@ -151,5 +158,5 @@ def save_datme_visualization(directory, capture, content, result, *, steps, rati
     # Reproduce the model's center crop, including its automatic size mode.
     spec = {"width": stats["content"]["width"] * 16, "height": stats["content"]["height"] * 16}
     images = {"content": prepare_reference_image(content, spec), "output": result}
-    _overview(directory, images, colored, stats, lo, hi, steps, ratio_mlp, ratio_attn)
-    write_json(directory / "stats.json", {"importance_range": [lo, hi], **stats})
+    _overview(directory, images, colored, stats, lo, hi, steps, ratio_mlp, ratio_attn, algorithm)
+    write_json(directory / "stats.json", {"algorithm": algorithm, "importance_range": [lo, hi], **stats})

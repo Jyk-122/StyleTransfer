@@ -5,14 +5,16 @@ import math
 import re
 
 
-TOKEN_MERGE_ALGORITHMS = ("tomesd", "toma", "tomesd_mlerp", "datme")
+DATME_ALGORITHMS = ("datme", "datme_coverage")
+TOKEN_MERGE_ALGORITHMS = ("tomesd", "toma", "tomesd_mlerp", *DATME_ALGORITHMS)
 
 
 def add_token_merge_arguments(parser):
     parser.add_argument("--token-merge-algorithm", choices=TOKEN_MERGE_ALGORITHMS, default="tomesd",
-                        help="MLP algorithm (default: tomesd). datme ranks and matches each grid globally "
-                             "using content saliency, reusing assignments across layers and timesteps. "
-                             "With tomesd or datme, attention uses ToMeSD. "
+                        help="MLP algorithm (default: tomesd). Both DaTMe variants use global content-guided "
+                             "ranking and nearest neighbors, reused across layers and timesteps. "
+                             "datme_coverage prioritizes one destination per eligible 2x2 cell. "
+                             "With tomesd or either DaTMe variant, attention uses ToMeSD. "
                              "toma and tomesd_mlerp support MLP only.")
     parser.add_argument("--token-merge-ratio-mlp", type=float, default=0.0,
                         help="Fraction of output/content tokens REMOVED before MLP; 0 disables MLP merging.")
@@ -51,17 +53,19 @@ def validate_token_merge_options(algorithm="tomesd", ratio_mlp=0.0, ratio_attn=0
             raise ValueError(f"--token-merge-ratio-{branch} must be finite and in [0, 1); it is the removed fraction")
         if (branch == "attn" or algorithm in ("tomesd", "tomesd_mlerp")) and ratio > 0.75:
             raise ValueError("Local ToMeSD keeps one anchor per 2x2 cell; its maximum ratio is 0.75")
-    if ratio_attn and algorithm not in ("tomesd", "datme"):
-        raise ValueError("ToMeSD attention merging requires --token-merge-algorithm tomesd or datme")
+    if ratio_attn and algorithm not in ("tomesd", *DATME_ALGORITHMS):
+        raise ValueError("ToMeSD attention merging requires --token-merge-algorithm tomesd, datme or datme_coverage")
     if not ratio_mlp and not ratio_attn:
         return None
     config = {"algorithm": algorithm, "ratio_mlp": float(ratio_mlp), "ratio_attn": float(ratio_attn),
               "layers": ",".join(terms), "scope": "attn_mlp" if ratio_attn and ratio_mlp else "attn" if ratio_attn else "mlp",
               "mlp_roles": ["output", "content"], "attn_roles": ["text", "style"], "window_size": 4}
-    if algorithm == "datme" and ratio_mlp:
+    if algorithm in DATME_ALGORITHMS and ratio_mlp:
         config.update(window_size=None, attn_window_size=4 if ratio_attn else None,
                       datme_ranking="global_per_role", datme_matching="global_spatial_nearest",
                       datme_output_source="resized_content_importance")
+        if algorithm == "datme_coverage":
+            config["datme_destination_cell_size"] = 2
     return config
 
 

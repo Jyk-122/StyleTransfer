@@ -5,6 +5,8 @@
 # bash train.sh --kv-mode off --style-kv-mode isolated --lora_checkpoint /path/to/style_lora.safetensors \
 #   --token-merge-algorithm datme --token-merge-ratio-mlp 0.5 --token-merge-ratio-attn 0.5 \
 #   --output_path ./models/style_transfer/datme_global_m050_a050
+# To spread MLP destinations across 2x2 cells with the same budget, use
+# --token-merge-algorithm datme_coverage and a separate --output_path.
 # ToMeSD text/style attention merging, after validating training-free quality/speed:
 # bash train.sh --lora_checkpoint /path/to/style_lora.safetensors \
 #   --token-merge-algorithm tomesd --token-merge-ratio-mlp 0.0 --token-merge-ratio-attn 0.25 \

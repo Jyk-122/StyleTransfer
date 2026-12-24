@@ -5,7 +5,8 @@ to a 4x4 tile, then a per-role global removal budget. ToMeSD+MLERP uses the same
 routing with maximum-norm aggregation. Local ToMA: greedy facility location
 inside 4x4 tiles and matrix merge/unmerge (assignment scale 1000).
 Spatial-only DaTMe: globally rank content and output separately using content
-saliency. Reuse each role's spatial nearest neighbors across MLPs and steps.
+saliency. Optionally spread destinations across 2x2 cells. Reuse each role's
+global spatial nearest neighbors across MLPs and steps.
 Attention merging uses ToMeSD and each representative's original RoPE position.
 Attention merges text/style separately; output/content attention stays full length.
 Optional MLP merging still targets output/content. No new weights.
@@ -22,7 +23,7 @@ import torch.nn.functional as F
 from diffsynth.core.attention import attention_forward
 from diffsynth.models.flux2_dit import apply_rotary_emb
 from patch_style_kv_cache import _attention as isolated_attention
-from token_merge_options import validate_token_merge_options, resolve_token_merge_layers
+from token_merge_options import DATME_ALGORITHMS, validate_token_merge_options, resolve_token_merge_layers
 
 
 MLERP_EPS = 1e-6
@@ -279,8 +280,33 @@ def datme_importance(latents, grid):
     return torch.linalg.vector_norm(residual, dim=1, keepdim=True)
 
 
+def _datme_coverage_order(order, height, width, removed, n_dst, cell_size):
+    """Prioritize one destination per nonempty cell, keeping the protected suffix intact."""
+    count = removed + n_dst
+    candidates = order[:, :count]  # ascending global importance, excluding protected tokens
+    rank = torch.arange(count, device=order.device).expand_as(candidates)
+    rows = (height + cell_size - 1) // cell_size
+    cols = (width + cell_size - 1) // cell_size
+    cells = (candidates // (width * cell_size)) * cols + (candidates % width) // cell_size
+
+    # One highest-ranked eligible token per cell. Integer ranks are unique
+    # even on flat maps. Fully protected cells consume no destination slots.
+    best = order.new_full((order.shape[0], rows * cols), -1)
+    best.scatter_reduce_(1, cells, rank, reduce="amax")
+    winner = best.gather(1, cells) == rank
+    # Winners first, then global rank. This also covers as many distinct
+    # cells as possible if n_dst is insufficient, without changing the budget.
+    priority = rank + winner * count
+    selected = priority.topk(n_dst, dim=1, sorted=False).indices
+    # Stable partition restores the original nearest-neighbor tie order.
+    # All tensors have fixed sizes, with no CPU reads of per-image counts.
+    is_dst = torch.zeros_like(candidates).scatter_(1, selected, 1)
+    partition = is_dst.argsort(dim=1, stable=True)
+    return torch.cat((candidates.gather(1, partition), order[:, count:]), dim=1)
+
+
 @torch.no_grad()
-def datme_groups(importance, ratio, *, capture=None):
+def datme_groups(importance, ratio, *, destination_cell_size=None, capture=None):
     """Global assignment on one role's grid, with independent high-score tokens."""
     batch, _, height, width = importance.shape
     count = height * width
@@ -297,6 +323,8 @@ def datme_groups(importance, ratio, *, capture=None):
     # Equal scores follow row-major order. Protected tokens cannot receive sources.
     order = importance.flatten(1).argsort(dim=1, stable=True)
     n_dst = kept - kept // 2
+    if destination_cell_size is not None:
+        order = _datme_coverage_order(order, height, width, removed, n_dst, destination_cell_size)
     candidates = order[:, :removed + n_dst]
     y = (candidates // width).float()
     x = (candidates % width).float()
@@ -436,7 +464,8 @@ class TokenMerge:
         self.last_counts = {}
         self.last_attn_counts = {}
         self.cached_condition_counts = {}
-        self.uses_datme = config["algorithm"] == "datme" and config["ratio_mlp"] > 0
+        self.uses_datme = config["algorithm"] in DATME_ALGORITHMS and config["ratio_mlp"] > 0
+        self.mlp_algorithm = "datme_spatial" if config["algorithm"] == "datme" else config["algorithm"]
         self.last_datme = {}
         self.datme_capture = None
 
@@ -452,8 +481,8 @@ class TokenMerge:
                   "condition_kv": "merged" if self.options["ratio_attn"] else "full", "version": 3}
         if self.options["algorithm"] == "tomesd_mlerp":
             config.update(aggregation="mlerp_max_norm", mlerp_epsilon=MLERP_EPS, mlerp_near_zero="mean")
-        if self.options["algorithm"] == "datme":
-            config.update(mlp_algorithm="datme_spatial" if self.uses_datme else None,
+        if self.options["algorithm"] in DATME_ALGORITHMS:
+            config.update(mlp_algorithm=self.mlp_algorithm if self.uses_datme else None,
                           attn_algorithm="tomesd" if self.options["ratio_attn"] else None)
         if self.uses_datme:
             config.update(version=4, aggregation="mean", datme_scale=DATME_SCALE,
@@ -468,10 +497,9 @@ class TokenMerge:
                 "cached_condition_attn_tokens": dict(self.cached_condition_counts)}
 
     def describe(self):
-        mlp = "datme_spatial" if self.uses_datme else self.options["algorithm"]
         branches = []
         if self.options["ratio_mlp"]:
-            branches.append(f'{mlp} targets {self.options["ratio_mlp"]:.2%} removal for output/content MLP')
+            branches.append(f'{self.mlp_algorithm} targets {self.options["ratio_mlp"]:.2%} removal for output/content MLP')
         if self.options["ratio_attn"]:
             branches.append(f'tomesd targets {self.options["ratio_attn"]:.2%} removal for text/style attention')
         return f'Token merging in {len(self.selected_layers)} layers. ' + " and ".join(branches) + "."
@@ -496,13 +524,16 @@ class TokenMerge:
         clean = latents[:, content.start:content.start + content.count]
         importance = datme_importance(clean, content)
         capture = self.datme_capture
-        content_idx, n_content = datme_groups(importance, ratio, capture=capture["content"] if capture else None)
+        cell_size = self.options.get("datme_destination_cell_size")
+        content_idx, n_content = datme_groups(importance, ratio, destination_cell_size=cell_size,
+                                              capture=capture["content"] if capture else None)
         report["content_builds"] += 1
         # SFT and inference use identical information. Resize the scores only,
         # then rank and match on the output grid independently of content IDs.
         output_scores = F.interpolate(importance, size=(output.height, output.width),
                                       mode="bilinear", align_corners=False)
-        out_idx, n_out = datme_groups(output_scores, ratio, capture=capture["output"] if capture else None)
+        out_idx, n_out = datme_groups(output_scores, ratio, destination_cell_size=cell_size,
+                                     capture=capture["output"] if capture else None)
         report["output_builds"] += 1
         report["last_output_source"] = "content"
 

@@ -16,7 +16,7 @@ import time
 from eval.common import fingerprint, local_model_identity, read_image, runtime_versions, sha256_file, write_json, write_jsonl
 from eval.generate import make_pipeline
 from image_sizes import add_reference_size_arguments, prepare_reference_images, reference_size_settings
-from token_merge_options import add_token_merge_arguments, validate_token_merge_options
+from token_merge_options import DATME_ALGORITHMS, add_token_merge_arguments, validate_token_merge_options
 
 PROMPT = ("Transfer the visual style of image 2 to image 1 while preserving the content, "
           "structure, objects and layout of image 1.")
@@ -53,7 +53,7 @@ def parser():
                    help="Gather tokens using learned deterministic routers from the SAME --lora-path checkpoint")
     add_token_merge_arguments(p)
     p.add_argument("--visualize-datme", action="store_true",
-                   help="Export per-image content/output DaTMe MLP maps and an overview (requires datme and MLP ratio > 0).")
+                   help="Export content/output MLP maps and an overview for datme or datme_coverage with MLP ratio > 0.")
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--steps", type=int, default=4)
     p.add_argument("--cfg", type=float, default=1.0)
@@ -124,8 +124,8 @@ def main(argv=None):
     args = parser().parse_args(argv)
     merging = validate_token_merge_options(args.token_merge_algorithm, args.token_merge_ratio_mlp,
                                             args.token_merge_ratio_attn, args.token_merge_layers)
-    if args.visualize_datme and (args.token_merge_algorithm != "datme" or not args.token_merge_ratio_mlp):
-        raise ValueError("--visualize-datme requires --token-merge-algorithm datme and --token-merge-ratio-mlp > 0")
+    if args.visualize_datme and (args.token_merge_algorithm not in DATME_ALGORITHMS or not args.token_merge_ratio_mlp):
+        raise ValueError("--visualize-datme requires datme or datme_coverage and --token-merge-ratio-mlp > 0")
     if (args.layer_prune_scores is None) != (args.target_params_b is None):
         raise ValueError("Use --layer-prune-scores and --target-params-b together")
     if args.kv_mode == "on" and (args.style_kv_mode not in (None, "off") or args.layer_prune_scores
@@ -291,7 +291,7 @@ def main(argv=None):
             save_outputs(args.output_dir, row, content, style, result, (args.width, args.height))
             if args.visualize_datme:
                 save_datme_visualization(diagnostic_root / row["id"], merge_controller.datme_capture,
-                                         content, result, steps=args.steps,
+                                         content, result, steps=args.steps, algorithm=args.token_merge_algorithm,
                                          ratio_mlp=args.token_merge_ratio_mlp, ratio_attn=args.token_merge_ratio_attn)
             times.append(elapsed)
             state[row["id"]] = {"status": "ok", "pipeline_seconds": elapsed,
