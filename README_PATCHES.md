@@ -72,7 +72,7 @@ attention 仍用 ToMeSD 分别处理 text、style，保留完整的 content/outp
 | `--token-merge-ratio-attn` | `0.0` | text/style 在 Q/K/V 投影前各自的 token **减少**比例，0 关闭 |
 | `--token-merge-layers` | `all` | 两路共同的层选择，支持 `double`、`single` 或原始层号/范围 |
 
-仅推理支持 [`--visualize-datme`](#datme-visualization)，默认关闭。`datme` 和 `datme_coverage` 在 MLP 比例大于 0 时均可使用。
+仅推理支持 [`--token-merge-mlp-diagnostic`](#mlp-diagnostic) 和 [`--visualize-datme`](#datme-visualization)，默认均关闭。前者用于 ToMeSD + cycle 的四组对照，后者用于 MLP 比例大于 0 的两版 DaTMe。
 
 两个比例都为 0 时不 attach merging 补丁，直接运行原模型路径。只设置一个非零比例时另一分支不合并。旧参数 `--token-merge-ratio` 已替换为 `--token-merge-ratio-mlp`；复现旧实验时设置 `--token-merge-ratio-attn 0`。
 
@@ -229,6 +229,99 @@ PY
 降时为负表示比未合并的同缓存基线更慢。用 `attn_text_style050` 衡量加入 MLP 合并后的净收益。同一算法内先比较 `fixed`、`cycle` 和 `random` 的画质、命中 DiT 和命中 pipeline 耗时。保持 `--seed` 不变，改 `MERGE_SEED` 并重跑公共配置可以检查结果对选点随机性的敏感程度。
 
 检查 DaTMe 组 `timing.json` 中的 `token_merge.samples[].datme`。`content_builds` 和 `output_builds` 统计每个角色的分组份数。`fixed` 各为 1，`reused_forwards` 为步数减 1。`cycle` 和 `random` 各为选中层数乘步数，全 25 层、2 步时各为 50，4 步时各为 100，`reused_forwards` 为 0。条件 prefill 不计入分组。`last_output_source` 仍为 `content`。MLP 减少 50% 时 `last_forward_mlp_tokens` 应显示 output 2304 → 1152、content 1024 → 512。
+
+<a id="mlp-diagnostic"></a>
+
+### ToMeSD + cycle 的 MLP 合并误差诊断
+
+用 `infer.py --token-merge-mlp-diagnostic` 选择一组。四组都传 `tomesd`、`cycle`、MLP 0.5、attention 0.5，参数不匹配时会在加载模型前报错。仅改变 content/output 的 MLP 更新。text/style 的 attention 仍各自减少 50%，content/output 的 Q/K/V、原始残差、gate 和 RoPE 保持不变。**A 是仅合并 attention 的对照**，可用来单独观察增加 MLP 合并带来的画质变化。
+
+记 `x` 为当前层归一化和时间调制后的 MLP 输入，`F` 包含 MLP 的输出投影，`M` 按组平均，`U` 把结果复制回组内各位置。双流和单流都在加回残差前执行下表操作。
+
+| 组别 | MLP 更新 | 每层实际送入 MLP 的 token 数（output + content） | 检查目的 |
+| --- | --- | ---: | --- |
+| A | `F(x)` | 3328 | 跳过 MLP 分组，保留逐 token 更新 |
+| B | `U(F(M(x)))` | 1664 | 复现原有 ToMeSD + cycle |
+| C | `U(M(F(x)))` | 3328 | 先算完整 MLP 再取组均值，单独保留组内差异丢失 |
+| D | `B + (A - C)` | 3328 + 1664 | 保留合并分支的组均值，补回每个 token 相对组均值的真实偏差 |
+
+B、C、D 分别按当前层的 **输入** 匹配，content 与 output 独立分组。D 在一次前向中共用同一份分组，均值和差分用 FP32 计算后转回模型精度。公式中的 A、B、C 都取自 D 当层的同一个输入。跨实验固定选点种子可复现候选锚点，后续特征的变化仍会影响 source 匹配。不能直接对四张最终图片做加减来得到以上分解。
+
+#### 一次跑完四组
+
+在项目根目录的 Bash 里替换路径。默认 4 步、CFG 1，复测 2 步时改 `STEPS=2` 并重跑整段。先看 `out_1_0` 时可设 `N_CONTENT=2`、`N_STYLE=1`。每组使用独立目录，重新选权重、强度或种子时更换 `OUT`。
+
+```bash
+set -euo pipefail
+export CUDA_VISIBLE_DEVICES=0
+MODEL=/path/to/FLUX.2-klein-4B
+LORA=/path/to/current_style_lora.safetensors
+REFS=/path/to/references
+PROMPT_CACHE=""  # 可填固定 prompt 的 .safetensors 路径，留空则加载文本编码器
+STEPS=4
+N_CONTENT=4
+N_STYLE=4
+OUT="./datasets/outputs/tomesd_cycle_abcd_s${STEPS}_c${N_CONTENT}_s${N_STYLE}_run01"
+
+common=(
+  --model-path "$MODEL" --lora-path "$LORA" --alpha 0.5
+  --references-dir "$REFS" --content-count "$N_CONTENT" --style-count "$N_STYLE"
+  --height 768 --width 768
+  --content-height 512 --content-width 512 --style-height 512 --style-width 512
+  --device cuda --dtype bfloat16 --steps "$STEPS" --cfg 1 --seed 0
+  --kv-mode off --style-kv-mode cached --warmup-runs 0 --profile-components
+  --token-merge-algorithm tomesd --token-merge-layers all
+  --token-merge-mlp-destination cycle --token-merge-seed 0
+  --token-merge-ratio-mlp 0.5 --token-merge-ratio-attn 0.5
+)
+if [[ -n "$PROMPT_CACHE" ]]; then
+  common+=(--prompt-embedding-path "$PROMPT_CACHE")
+fi
+for mode in A B C D; do
+  python infer.py "${common[@]}" --token-merge-mlp-diagnostic "$mode" --output-dir "$OUT/$mode"
+done
+```
+
+#### 并排检查线条与局部误差
+
+在同一终端继续执行。脚本按样本 ID 拼接原始 PNG，保留每个像素，左上 A、右上 B、左下 C、右下 D。打开 `$OUT/compare/out_1_0.png` 检查人物轮廓、发丝和衣物褶皱。原图和风格参考可查看 `$OUT/A/out_1_0_triplet.jpg`。
+
+```bash
+python - "$OUT" <<'PY'
+import json
+import sys
+from pathlib import Path
+from PIL import Image, ImageDraw
+
+root = Path(sys.argv[1])
+dest = root / "compare"
+dest.mkdir(exist_ok=True)
+labels = ["A   Full MLP", "B   ToMeSD + cycle", "C   Mean of full outputs", "D   Within-group differences restored"]
+state = json.loads((root / "D" / "infer_state.json").read_text())
+for key, row in sorted(state.items()):
+    assert row["status"] == "ok", key
+    for i, label in enumerate(labels):
+        with Image.open(root / label[0] / f"{key}.png") as im:
+            if i == 0:
+                w, h = im.size
+                grid = Image.new("RGB", (2*w, 2*(h+30)), "white")
+                draw = ImageDraw.Draw(grid)
+            assert im.size == (w, h), key
+            x, y = (i % 2)*w, (i // 2)*(h+30)
+            draw.text((x+8, y+8), label, fill="black")
+            grid.paste(im, (x, y+30))
+    grid.save(dest / f"{key}.png")
+    for role, m in row["token_merge"]["mlp_error"].items():
+        frac, rel = m["within_group_fraction"], m["relative_l2"]
+        share = f"{frac:.1%}" if frac is not None else "n/a"
+        error = f"{rel:.4f}" if rel is not None else "n/a"
+        print(f"{key} {role:7s}  within-group share={share:>6s}  relative L2={error}  layer-steps={m['layer_steps']}")
+PY
+```
+
+- **D 比 B 明显更接近 A，C 仍模糊**，优先验证低成本的组内差分补偿。**C 明显改善，D 仍模糊**，优先检查输入平均导致的组均值偏差。若 A 已经模糊，先与相同 KV 配置、两路都不合并的基线对照。
+- D 在 `infer_state.json` 和 `timing.json` 的每个样本 `token_merge` 统计中提供 `mlp_error`（后者位于 `token_merge.samples[]`）。按角色累计各层各步 gate 前的平方误差，`within_group_sse` 为 `||A-C||²`，`mean_bias_sse` 为 `||C-B||²`，`full_output_sse` 为 `||A||²`。两项误差在组内正交，`within_group_fraction` 为第一项占两项之和的比例，`relative_l2` 为两项之和除以完整输出平方和后开方。分母为零时记为 `null`。这些数值反映 D 轨迹上的局部特征误差，不能直接解释为最终画质损失比例。
+- `layer_steps` 在 25 层、4 步时每个角色应为 100，2 步时为 50。统计排除条件预填充，每张图单独清零。`last_forward_mlp_tokens` 中的 `mlp_pass_tokens` 列出每次实际计算的长度，`processed` 为它们的总和。C、D 用于质量诊断，D 还包含统计开销。正式测速沿用上面的常规推理脚本，分开报告缓存建立与命中耗时。
 
 <a id="datme-visualization"></a>
 

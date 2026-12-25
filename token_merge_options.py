@@ -8,6 +8,7 @@ import re
 DATME_ALGORITHMS = ("datme", "datme_coverage")
 TOKEN_MERGE_ALGORITHMS = ("tomesd", "toma", "tomesd_mlerp", *DATME_ALGORITHMS)
 MLP_DESTINATIONS = ("fixed", "cycle", "random")
+MLP_DIAGNOSTICS = ("A", "B", "C", "D")
 
 
 def add_token_merge_arguments(parser):
@@ -50,7 +51,7 @@ def _layer_terms(layers):
 
 
 def validate_token_merge_options(algorithm="tomesd", ratio_mlp=0.0, ratio_attn=0.0, layers="all",
-                                 mlp_destination="fixed", seed=0):
+                                 mlp_destination="fixed", seed=0, *, mlp_diagnostic=None):
     terms = _layer_terms(layers)
     algorithm = algorithm or "tomesd"
     if algorithm not in TOKEN_MERGE_ALGORITHMS:
@@ -67,11 +68,20 @@ def validate_token_merge_options(algorithm="tomesd", ratio_mlp=0.0, ratio_attn=0
             raise ValueError("Local ToMeSD keeps one anchor per 2x2 cell; its maximum ratio is 0.75")
     if ratio_attn and algorithm not in ("tomesd", *DATME_ALGORITHMS):
         raise ValueError("ToMeSD attention merging requires --token-merge-algorithm tomesd, datme or datme_coverage")
+    if mlp_diagnostic is not None:
+        if mlp_diagnostic not in MLP_DIAGNOSTICS:
+            raise ValueError("--token-merge-mlp-diagnostic must be A, B, C or D")
+        if (algorithm, mlp_destination, ratio_mlp, ratio_attn) != ("tomesd", "cycle", 0.5, 0.5):
+            raise ValueError("--token-merge-mlp-diagnostic requires --token-merge-algorithm tomesd "
+                             "--token-merge-mlp-destination cycle --token-merge-ratio-mlp 0.5 "
+                             "--token-merge-ratio-attn 0.5")
     if not ratio_mlp and not ratio_attn:
         return None
     config = {"algorithm": algorithm, "ratio_mlp": float(ratio_mlp), "ratio_attn": float(ratio_attn),
               "layers": ",".join(terms), "scope": "attn_mlp" if ratio_attn and ratio_mlp else "attn" if ratio_attn else "mlp",
               "mlp_roles": ["output", "content"], "attn_roles": ["text", "style"], "window_size": 4}
+    if mlp_diagnostic is not None:
+        config["mlp_diagnostic"] = mlp_diagnostic
     if ratio_mlp and mlp_destination != "fixed":
         if algorithm == "toma":
             raise ValueError("ToMA selects its own representatives and requires --token-merge-mlp-destination fixed")

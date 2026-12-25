@@ -10,6 +10,7 @@ can reselect MLP destinations per block and timestep.
 Attention merging uses ToMeSD and each representative's original RoPE position.
 Attention merges text/style separately; output/content attention stays full length.
 Optional MLP merging still targets output/content. No new weights.
+Inference diagnostics A-D separate group-mean bias from lost within-group updates.
 References and deliberate adaptations are documented in README_PATCHES.md.
 """
 from __future__ import annotations
@@ -571,9 +572,11 @@ class TokenMerge:
         self.cached_condition_counts = {}
         self.uses_datme = config["algorithm"] in DATME_ALGORITHMS and config["ratio_mlp"] > 0
         self.destination = config.get("mlp_destination", "fixed")
-        self.per_layer = self.destination != "fixed"
+        self.mlp_diagnostic = config.get("mlp_diagnostic")
+        self.per_layer = self.destination != "fixed" and self.mlp_diagnostic != "A"
         self.layer_index = {name: i for i, name in enumerate(selected_layers)}
         self.mlp_algorithm = "datme_spatial" if config["algorithm"] == "datme" else config["algorithm"]
+        self.mlp_errors = {}
         self.last_datme = {}
         self.datme_capture = None
 
@@ -604,17 +607,36 @@ class TokenMerge:
                               datme_output="per_layer_and_timestep")
             else:
                 config["tomesd_anchor"] = f"{self.destination}_per_2x2"
+        if self.mlp_diagnostic:
+            config.update(version=6, aggregation="mean", mlp_grouping=self.mlp_diagnostic != "A")
         return config
 
     def stats(self):
         return {**self.config(), "last_forward_mlp_tokens": dict(self.last_counts),
                 "last_forward_attn_tokens": dict(self.last_attn_counts),
+                **({"mlp_error": self._mlp_error_stats()} if self.mlp_diagnostic == "D" else {}),
                 **({"datme": dict(self.last_datme)} if self.uses_datme else {}),
                 "cached_condition_attn_tokens": dict(self.cached_condition_counts)}
 
+    def _mlp_error_stats(self):
+        # Synchronize once per role after generation, never inside a DiT block.
+        result = {}
+        for role, samples in self.mlp_errors.items():
+            within, bias, reference = torch.stack(samples).cpu().double().sum(0).tolist()
+            total = within + bias
+            result[role] = dict(layer_steps=len(samples), within_group_sse=within, mean_bias_sse=bias,
+                                full_output_sse=reference, within_group_fraction=within / total if total else None,
+                                relative_l2=(total / reference) ** 0.5 if reference else None)
+        return result
+
     def describe(self):
         branches = []
-        if self.options["ratio_mlp"]:
+        if self.mlp_diagnostic:
+            mode = {"A": "full MLP, grouping bypassed", "B": "merged MLP", "C": "group means of full MLP outputs",
+                    "D": "merged MLP plus within-group differences from full MLP"}[self.mlp_diagnostic]
+            branches.append(f'MLP diagnostic {self.mlp_diagnostic}: {mode} '
+                            f'(ToMeSD 50% groups, cycle, seed {self.options["destination_seed"]})')
+        elif self.options["ratio_mlp"]:
             branches.append(f'{self.mlp_algorithm} targets {self.options["ratio_mlp"]:.2%} removal for output/content MLP')
             if self.per_layer:
                 branches[-1] += f' ({self.destination} destinations per layer and timestep, seed {self.options["destination_seed"]})'
@@ -732,6 +754,9 @@ class TokenMerge:
                 raise ValueError("DaTMe layout does not match the MLP input")
             self.last_counts[layer] = plan.role_counts
             return plan
+        # A must also use the original fused single-stream projection on cache hits,
+        # exactly as in attention-only inference. An identity MLP plan selects it.
+        full_reference = branch == "mlp" and self.mlp_diagnostic == "A"
         parts, counts = [], {}
         offset = layout.text_tokens if with_text else 0
         if offset:
@@ -741,7 +766,7 @@ class TokenMerge:
         for i, grid in enumerate(layout.grids):
             segment = x[:, offset + grid.start:offset + grid.start + grid.count]
             merge_role = grid.role == "style" if branch == "attn" else grid.role in ("output", "content")
-            if not merge_role or int(ratio * grid.count) == 0:
+            if full_reference or not merge_role or int(ratio * grid.count) == 0:
                 plan = IdentityPlan(grid.count)
             else:
                 hard_groups, capacity, matrix_groups = self._geometry(grid, ratio, x.device)
@@ -762,12 +787,54 @@ class TokenMerge:
         plan = PackedPlan(parts)
         if plan.input_count != x.shape[1]:
             raise ValueError(f"Token merging layout does not match the {branch} input")
+        if branch == "mlp" and self.mlp_diagnostic:
+            # Group count and actual MLP input lengths differ in C and D.
+            for role in ("output", "content"):
+                if role in counts:
+                    n, k = counts[role]["original"], counts[role]["processed"]
+                    passes = [k] if self.mlp_diagnostic == "B" else [n]
+                    if self.mlp_diagnostic == "D" and plan.output_count < plan.input_count:
+                        passes.append(k)
+                    counts[role] = dict(original=n, grouped=k, mlp_pass_tokens=passes, processed=sum(passes))
         (self.last_counts if branch == "mlp" else self.last_attn_counts)[layer] = dict(counts)
         plan = plan if plan.output_count < plan.input_count else IdentityPlan(plan.input_count)
         # Counts used to build the attention mask belong to this invocation,
         # not the controller's mutable reporting state (checkpoint-safe).
         plan.role_counts = counts
         return plan
+
+    def apply_mlp(self, x, plan, mlp):
+        """Evaluate the MLP update before the block's gate and full-length residual."""
+        if plan.input_count == plan.output_count or self.mlp_diagnostic == "A":
+            return mlp(x)
+        if self.mlp_diagnostic is None or self.mlp_diagnostic == "B":
+            return plan.unmerge(mlp(plan.merge(x)))
+
+        # C and D reuse the plan computed on this layer's modulated INPUT.
+        # Never re-match on F(x) or use outputs from a different trajectory.
+        full = mlp(x)
+        if self.mlp_diagnostic == "C":
+            return plan.unmerge(plan.merge(full))
+
+        # D = A - (C - B). Accumulate means and subtract in fp32 before casting back.
+        dtype = full.dtype
+        full = full.float()
+        mean = plan.unmerge(plan.merge(full))
+        bias = mean - plan.unmerge(mlp(plan.merge(x)).float())
+        offset = 0
+        for role, counts in plan.role_counts.items():
+            end = offset + counts["original"]
+            part = slice(offset, end)
+            if role in ("output", "content"):
+                ref = full[:, part]
+                within = ref - mean[:, part]
+                energies = torch.stack((within.square().sum(), bias[:, part].square().sum(), ref.square().sum()))
+                self.mlp_errors.setdefault(role, []).append(energies.detach())
+            else:
+                # In isolated mode keep the exact dense text/style update.
+                bias[:, part] = 0
+            offset = end
+        return (full - bias).to(dtype)
 
 
 def _dit_forward(self, hidden_states, encoder_hidden_states=None, timestep=None, img_ids=None,
@@ -791,6 +858,7 @@ def _dit_forward(self, hidden_states, encoder_hidden_states=None, timestep=None,
         if controller.per_layer and not capture:
             if "input_layout" not in state:
                 state["input_layout"] = _read_layout(img_ids, encoder_hidden_states.shape[1])
+                controller.mlp_errors.clear()
             layout = state["input_layout"]
             step_time = state.get("model_timestep", timestep)
             generator = controller.destination_generator(hidden_states.device, step_time)
@@ -825,10 +893,9 @@ def _dit_forward(self, hidden_states, encoder_hidden_states=None, timestep=None,
 def _ff_forward(self, x, token_merge_layout=None):
     if token_merge_layout is None:
         return self._token_merge_original_forward(x)
-    plan = self._token_merge_controller.plan(x, token_merge_layout, self._token_merge_layer, with_text=False)
-    if plan.input_count == plan.output_count:
-        return self._token_merge_original_forward(x)
-    return plan.unmerge(self._token_merge_original_forward(plan.merge(x)))
+    controller = self._token_merge_controller
+    plan = controller.plan(x, token_merge_layout, self._token_merge_layer, with_text=False)
+    return controller.apply_mlp(x, plan, self._token_merge_original_forward)
 
 
 def _double_attention_forward(self, hidden_states, encoder_hidden_states=None, attention_mask=None,
@@ -901,11 +968,12 @@ def _single_attn_plan(self, x, layout):
 
 
 def _single_mlp(self, x, plan):
-    x = plan.merge(x)
-    x = sliced_linear(self.to_qkv_mlp_proj, x, rows=slice(3 * self.inner_dim, None))
-    x = self.mlp_act_fn(x)
-    x = sliced_linear(self.to_out, x, columns=slice(self.inner_dim, None), include_bias=False)
-    return plan.unmerge(x)
+    def project(tokens):
+        tokens = sliced_linear(self.to_qkv_mlp_proj, tokens, rows=slice(3 * self.inner_dim, None))
+        tokens = self.mlp_act_fn(tokens)
+        return sliced_linear(self.to_out, tokens, columns=slice(self.inner_dim, None), include_bias=False)
+
+    return self._token_merge_controller.apply_mlp(x, plan, project)
 
 
 def _single_forward(self, hidden_states, attention_mask=None, image_rotary_emb=None,
@@ -949,15 +1017,17 @@ def _single_forward(self, hidden_states, attention_mask=None, image_rotary_emb=N
 
 
 def attach_token_merge(model, algorithm="tomesd", ratio_mlp=0.0, ratio_attn=0.0, layers="all",
-                       *, mlp_destination="fixed", seed=0):
+                       *, mlp_destination="fixed", seed=0, mlp_diagnostic=None):
     """Attach after KV isolation and LoRA loading, before optimizer/profiling.
 
     model can be a pipeline or its DiT. Default covers all double/single blocks.
     Two zero ratios attach nothing. Each zero ratio disables its own branch.
     Attention targets text/style; optional MLP merging targets output/content.
+    Inference-only A/B/C/D diagnostics require ToMeSD + cycle and both ratios 0.5.
     Compare fresh model instances; geometry/route state is not part of the checkpoint.
     """
-    config = validate_token_merge_options(algorithm, ratio_mlp, ratio_attn, layers, mlp_destination, seed)
+    config = validate_token_merge_options(algorithm, ratio_mlp, ratio_attn, layers, mlp_destination, seed,
+                                          mlp_diagnostic=mlp_diagnostic)
     if config is None:
         return None
     dit = getattr(model, "dit", model)

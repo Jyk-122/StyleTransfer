@@ -19,6 +19,8 @@
 
 用 `--token-merge-algorithm` 选择 `tomesd`（2×2 选点，4×4 内特征匹配）、`datme`（保护 content 高分位置，全局空间最近邻）或 `datme_coverage`（额外约束 2×2 覆盖）。50% 实验统一加 `--token-merge-ratio-mlp 0.5 --token-merge-ratio-attn 0.5 --kv-mode off`。推理搭配 `--style-kv-mode cached`，训练搭配 `--style-kv-mode isolated`。Attention 只合并 text/style。
 
+**MLP 合并误差诊断**　[四组推理脚本、原尺寸拼图和误差统计](README_PATCHES.md#mlp-diagnostic)。仅 `infer.py` 支持 `--token-merge-mlp-diagnostic A|B|C|D`。固定 ToMeSD + cycle、MLP 和 attention 各 50%，比较 A 完整 MLP、B 常规合并、C 完整输出组内平均、D 补回组内差异。A 仍合并 text/style attention。
+
 推理加 `--visualize-datme` 可导出 [DaTMe 可视化诊断](README_PATCHES.md#datme-visualization)。打开输出目录下的 `datme/out_0_0/overview.png`，对照原图、生成结果和两路的空间重要性、角色、合并组大小与匹配距离。
 
 ## Introduction
