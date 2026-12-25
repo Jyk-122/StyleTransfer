@@ -16,6 +16,7 @@ import time
 from eval.common import fingerprint, local_model_identity, read_image, runtime_versions, sha256_file, write_json, write_jsonl
 from eval.generate import make_pipeline
 from image_sizes import add_reference_size_arguments, prepare_reference_images, reference_size_settings
+from patch_mlp_compensation import METHODS as COMPENSATIONS, attach_mlp_compensation, compensation_spec
 from token_merge_options import DATME_ALGORITHMS, MLP_DIAGNOSTICS, add_token_merge_arguments, validate_token_merge_options
 
 PROMPT = ("Transfer the visual style of image 2 to image 1 while preserving the content, "
@@ -56,6 +57,11 @@ def parser():
                    help="Inference only, requires tomesd + cycle with both ratios 0.5. "
                         "A: full MLP, B: normal merging, C: average full outputs by group, "
                         "D: restore exact within-group differences (runs both MLPs).")
+    p.add_argument("--mlp-compensation", choices=COMPENSATIONS,
+                   help="Correct output/content MLP updates in ToMeSD + cycle 50/50 without a dense teacher.")
+    p.add_argument("--mlp-compensation-path", type=Path, help="Checkpoint from train_mlp_compensation.py.")
+    p.add_argument("--mlp-compensation-coefficient", type=float, help="Manual fixed scalar, without a checkpoint.")
+    p.add_argument("--mlp-compensation-rank", type=int, help="Lowrank prefix, defaults to the fitted maximum.")
     p.add_argument("--visualize-datme", action="store_true",
                    help="Export content/output MLP maps and an overview for datme or datme_coverage with MLP ratio > 0.")
     p.add_argument("--seed", type=int, default=0)
@@ -80,6 +86,10 @@ def _token_merge_kwargs(args):
 def build_cases(args):
     reference_sizes = reference_size_settings(args)
     merging = validate_token_merge_options(**_token_merge_kwargs(args))
+    correction = compensation_spec(merging, args.mlp_compensation, args.mlp_compensation_path,
+                                   args.mlp_compensation_coefficient, args.mlp_compensation_rank)
+    if correction is not None:
+        merging["mlp_compensation"] = correction
     style_kv_mode = args.style_kv_mode or ("cached" if args.layer_prune_scores or args.token_prune or merging else "off")
     settings = {key: getattr(args, key) for key in ("alpha", "seed", "steps", "cfg", "height", "width", "dtype", "device")}
     settings.update(model_path=str(args.model_path), lora_path=str(args.lora_path) if args.lora_path else None,
@@ -197,6 +207,15 @@ def main(argv=None):
         specification["implementation"]["patch_kvcache.py"] = sha256_file(root / "patch_kvcache.py")
     if args.visualize_datme:
         specification["implementation"]["datme_visualization.py"] = sha256_file(root / "datme_visualization.py")
+    if args.mlp_compensation:
+        specification["implementation"]["patch_mlp_compensation.py"] = sha256_file(root / "patch_mlp_compensation.py")
+        correction = cases[0]["generation"]["token_merge"]["mlp_compensation"]
+        trained = correction.get("training", {})
+        current = dict(lora_sha256=specification["lora_sha256"], alpha=cases[0]["generation"]["alpha"],
+                       steps=args.steps, token_merge_seed=args.token_merge_seed)
+        changed = [key for key, value in current.items() if key in trained and trained[key] != value]
+        if changed:
+            print(f"Warning: MLP compensation was fitted with different {', '.join(changed)}.", file=sys.stderr)
     identity = fingerprint(specification)
     config_path = args.output_dir / "infer_config.json"
     if config_path.exists():
@@ -256,6 +275,8 @@ def main(argv=None):
     if merging is not None:
         from patch_token_merge import attach_token_merge
         merge_controller = attach_token_merge(pipe, **_token_merge_kwargs(args))
+        if args.mlp_compensation:
+            attach_mlp_compensation(pipe, correction)
         write_json(args.output_dir / "token_merge.json", merge_controller.config())
         print(merge_controller.describe(), flush=True)
     if args.device.startswith("cuda"):

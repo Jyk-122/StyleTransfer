@@ -9,6 +9,7 @@
 | `patch_layer_prune.py` | `attach_layer_prune(model, importance_path, target_params_b)` | 按重要性选择参与计算的层，跳过其余层 | `--layer-prune-scores` + `--target-params-b` |
 | `patch_token_prune.py` | `attach_token_prune(model, ...)` | 每层路由全部 token，gather 后计算完整 block，再 scatter 回原位置 | 训练 `--token-prune-keep-ratio`，推理 `--token-prune` |
 | `patch_token_merge.py` | `attach_token_merge(model, algorithm, ratio_mlp, ratio_attn, layers)` | attention 合并 text/style；可选 MLP 合并 output/content | `--token-merge-ratio-mlp` + `--token-merge-ratio-attn`，可选算法/层 |
+| [`patch_mlp_compensation.py`](#mlp-compensation) | `attach_mlp_compensation(pipe, spec)` | 用 D 组拟合的线性映射补回两路 MLP 的组内差异 | `train_mlp_compensation.py` 拟合，`infer.py --mlp-compensation` 推理 |
 
 原 `style_kv_cache.py` 已改名；运行时属性仍叫 `pipe.style_kv_cache`，原有 `--style-kv-mode` 参数保持可用。
 
@@ -322,6 +323,105 @@ PY
 - **D 比 B 明显更接近 A，C 仍模糊**，优先验证低成本的组内差分补偿。**C 明显改善，D 仍模糊**，优先检查输入平均导致的组均值偏差。若 A 已经模糊，先与相同 KV 配置、两路都不合并的基线对照。
 - D 在 `infer_state.json` 和 `timing.json` 的每个样本 `token_merge` 统计中提供 `mlp_error`（后者位于 `token_merge.samples[]`）。按角色累计各层各步 gate 前的平方误差，`within_group_sse` 为 `||A-C||²`，`mean_bias_sse` 为 `||C-B||²`，`full_output_sse` 为 `||A||²`。两项误差在组内正交，`within_group_fraction` 为第一项占两项之和的比例，`relative_l2` 为两项之和除以完整输出平方和后开方。分母为零时记为 `null`。这些数值反映 D 轨迹上的局部特征误差，不能直接解释为最终画质损失比例。
 - `layer_steps` 在 25 层、4 步时每个角色应为 100，2 步时为 50。统计排除条件预填充，每张图单独清零。`last_forward_mlp_tokens` 中的 `mlp_pass_tokens` 列出每次实际计算的长度，`processed` 为它们的总和。C、D 用于质量诊断，D 还包含统计开销。正式测速沿用上面的常规推理脚本，分开报告缓存建立与命中耗时。
+
+<a id="mlp-compensation"></a>
+
+### 用 D 组训练和验证 MLP 差分补偿
+
+固定 **ToMeSD + cycle、MLP 50%、text/style attention 50%**。双流和单流均在 gate 与残差相加前补偿。content、output 始终同时启用，各自分组、独立求差，同一层共用一套参数。text/style 和 KV 预填充不参与拟合。
+
+沿用上节的 `M`（组内平均）、`U`（按组广播）和 `F`（MLP）。训练输入为 `Δx = x - U(M(x))`，监督目标为 D 组实际补回的 `Δy = F(x) - U(M(F(x)))`。推理输出为 `U(F(M(x))) + G(Δx)`，只对压缩后的 token 调用一次 MLP。
+
+| 方法 | 补偿项 | 拟合方式 |
+| --- | --- | --- |
+| `fixed` | `λ Δx` | 一个全局系数。默认按全部训练 token 做最小二乘，可用 `--fixed-coefficient 0.1` 固定为手填值 |
+| `channel` | `w ⊙ Δx` | 每层每通道单独拟合斜率。输入差分恒为零的通道系数取零 |
+| `lowrank` | `up(down(Δx))` | 每层独立做带岭正则的降秩回归。推理先降维，再按原分组在低维空间求差，最后升维 |
+
+#### 1. 训练并在同一批 D 组特征上验证
+
+在项目根目录用 Bash 运行。修改模型、LoRA、训练数据、验证参考图的路径。默认 4 步、CFG 1。复测两步可改 `STEPS=2` 后重跑。验证图按 `content_00.png` 至 `content_03.png`、`style_00.png` 至 `style_03.png` 命名。训练数据使用 StyleExpert 的 `metadata.json` 或 JSONL，只需要 `edit_image=[内容图路径, 风格图路径]`。统一使用推理提示词，无须目标图。
+
+```bash
+set -euo pipefail
+export CUDA_VISIBLE_DEVICES=0
+MODEL=/path/to/FLUX.2-klein-4B
+LORA=/path/to/current_style_lora.safetensors
+DATA=/path/to/StyleExpert-40K
+META="$DATA/metadata.json"
+REFS=/path/to/validation_references
+PROMPT_CACHE=""  # 有固定提示词缓存时填写 .safetensors 路径
+STEPS=4
+ROOT="./datasets/outputs/comp_tomesd_cycle_s${STEPS}_run01"
+FIT="$ROOT/fit"
+WEIGHTS="$FIT/compensation.safetensors"
+RANKS=(8 16 32)
+
+common=(
+  --model-path "$MODEL" --lora-path "$LORA" --alpha 0.5
+  --height 768 --width 768
+  --content-height 512 --content-width 512 --style-height 512 --style-width 512
+  --device cuda --dtype bfloat16 --steps "$STEPS" --cfg 1 --seed 0
+  --style-kv-mode cached --token-merge-layers all --token-merge-seed 0
+)
+if [[ -n "$PROMPT_CACHE" ]]; then
+  common+=(--prompt-embedding-path "$PROMPT_CACHE")
+fi
+evaluate=(
+  "${common[@]}" --kv-mode off --references-dir "$REFS" --content-count 4 --style-count 4
+  --token-merge-algorithm tomesd --token-merge-mlp-destination cycle
+  --token-merge-ratio-mlp 0.5 --token-merge-ratio-attn 0.5
+  --warmup-runs 0 --profile-components
+)
+
+# 先生成验证清单，不加载模型。训练与下面的生图对照使用同一批验证图片。
+python infer.py "${evaluate[@]}" --token-merge-mlp-diagnostic D --output-dir "$ROOT/D" --plan-only
+
+python train_mlp_compensation.py "${common[@]}" \
+  --dataset-base-path "$DATA" --metadata-path "$META" \
+  --train-count 64 --selection-seed 42 --validation-manifest "$ROOT/D/manifest.jsonl" \
+  --ranks "${RANKS[@]}" --ridge 0.001 --output-dir "$FIT"
+```
+
+训练入口使用冻结的 DiT 和已加载的风格 LoRA 做 D 组推理，在模型外闭式求解补偿权重，无需启动 LoRA 训练或反向传播。旧 D 组的统计文件只有误差汇总，拟合时会重新运行 D，取得真实的输入和输出差分。训练和验证各遍历一次，所有候选共享同一条验证轨迹，预测值不会写回 D 组。
+
+- 默认训练依次使用 `seed + 样本序号`，所有验证样本使用固定 `seed`。程序按文件 SHA-256 排除与验证集内容图或风格图重复的训练引用，含跨角色重复。没有独立验证清单时可把 `--validation-manifest ...` 换成 `--validation-count 16`，从元数据中先留出验证对。选型结束后再用独立测试集确认。
+- 每层只累计 FP32 的 `XᵀX`、`XᵀY` 和目标平方和，`X`、`Y` 分别为输入、输出差分。25 层、宽度 3072 时两组矩阵共约 1.76 GiB，另需模型、激活及求解空间。逐层用 FP64 求解，`--ridge` 乘以该层 `XᵀX` 对角线均值作为低秩正则强度。最大 rank 的方向按贡献排序，同一文件可加载任意更小正整数 rank。
+- `$FIT/pairs.json` 记录实际划分和噪声种子。`$FIT/compensation.safetensors` 保存拟合结果，独立于 LoRA。`$FIT/fit_report.json` 包含训练、验证总分，以及 `validation.roles`、`validation.layers` 分角色和逐层指标。重新拟合时换一个 `ROOT`。
+
+#### 2. 判断拟合能力
+
+先读终端表格的 `validation gain`、`content gain`、`output gain`。`gain = 1 - Σ‖Δy - G(Δx)‖² / Σ‖Δy‖²`。零补偿 `zero` 对应 B，得分为 0。1 表示恢复了全部组内差异，负值表示比零补偿更差，目标能量为零时记为 `null`。总分按实际误差能量汇总，某一路改善时仍需检查另一路是否退化。训练分数由拟合统计量计算，验证分数使用推理精度和实际补偿算子。
+
+这个指标衡量的是 D 轨迹上 gate 前的组内差异拟合程度。真实推理时，前几层的补偿会改变后续输入和匹配，因此还需对照以下生成结果。
+
+#### 3. 推理、画质与耗时对照
+
+在同一终端继续运行。A、B、D 分别对应仅 attention 合并、常规合并、真实差分恢复。补偿组无需传 `--token-merge-mlp-diagnostic`。`--lora-path` 仍指向原风格 LoRA。
+
+```bash
+for group in A B D; do
+  python infer.py "${evaluate[@]}" --token-merge-mlp-diagnostic "$group" --output-dir "$ROOT/$group"
+done
+for method in fixed channel; do
+  python infer.py "${evaluate[@]}" --mlp-compensation "$method" \
+    --mlp-compensation-path "$WEIGHTS" --output-dir "$ROOT/$method"
+done
+for rank in "${RANKS[@]}"; do
+  python infer.py "${evaluate[@]}" --mlp-compensation lowrank \
+    --mlp-compensation-path "$WEIGHTS" --mlp-compensation-rank "$rank" \
+    --output-dir "$ROOT/lowrank_$rank"
+done
+```
+
+也可以直接试一个固定系数，省去拟合和权重加载。下面的命令只依赖第 1 节中的变量和数组定义。
+
+```bash
+python infer.py "${evaluate[@]}" --mlp-compensation fixed \
+  --mlp-compensation-coefficient 0.1 --output-dir "$ROOT/fixed_0.1"
+```
+
+在各目录中对比同名的 `out_1_0.png` 等原始预测。以 B 为参照检查线条恢复程度，以 A 判断 MLP 合并的净收益。D 需要额外执行完整 MLP，只作为画质参考。`timing.json` 分开记录 KV 建立与命中耗时。正式复测延迟时去掉 `--profile-components`，改用新目录并保持各组预热次数一致。
 
 <a id="datme-visualization"></a>
 

@@ -9,7 +9,8 @@ saliency. Optionally spread destinations across 2x2 cells. ToMeSD and DaTMe
 can reselect MLP destinations per block and timestep.
 Attention merging uses ToMeSD and each representative's original RoPE position.
 Attention merges text/style separately; output/content attention stays full length.
-Optional MLP merging still targets output/content. No new weights.
+Optional MLP merging still targets output/content. A fitted correction can be
+attached separately without changing the DiT parameters.
 Inference diagnostics A-D separate group-mean bias from lost within-group updates.
 References and deliberate adaptations are documented in README_PATCHES.md.
 """
@@ -573,6 +574,8 @@ class TokenMerge:
         self.uses_datme = config["algorithm"] in DATME_ALGORITHMS and config["ratio_mlp"] > 0
         self.destination = config.get("mlp_destination", "fixed")
         self.mlp_diagnostic = config.get("mlp_diagnostic")
+        self.mlp_observer = None  # Optional read-only fitting callback on the D trajectory.
+        self.mlp_compensation = None
         self.per_layer = self.destination != "fixed" and self.mlp_diagnostic != "A"
         self.layer_index = {name: i for i, name in enumerate(selected_layers)}
         self.mlp_algorithm = "datme_spatial" if config["algorithm"] == "datme" else config["algorithm"]
@@ -609,6 +612,8 @@ class TokenMerge:
                 config["tomesd_anchor"] = f"{self.destination}_per_2x2"
         if self.mlp_diagnostic:
             config.update(version=6, aggregation="mean", mlp_grouping=self.mlp_diagnostic != "A")
+        if self.mlp_compensation is not None:
+            config.update(version=7, mlp_compensation=self.mlp_compensation.spec)
         return config
 
     def stats(self):
@@ -642,6 +647,8 @@ class TokenMerge:
                 branches[-1] += f' ({self.destination} destinations per layer and timestep, seed {self.options["destination_seed"]})'
         if self.options["ratio_attn"]:
             branches.append(f'tomesd targets {self.options["ratio_attn"]:.2%} removal for text/style attention')
+        if self.mlp_compensation is not None:
+            branches.append(f'{self.mlp_compensation.spec["method"]} MLP compensation on both output and content')
         return f'Token merging in {len(self.selected_layers)} layers. ' + " and ".join(branches) + "."
 
     @staticmethod
@@ -803,12 +810,16 @@ class TokenMerge:
         plan.role_counts = counts
         return plan
 
-    def apply_mlp(self, x, plan, mlp):
+    def apply_mlp(self, x, plan, mlp, layer=None):
         """Evaluate the MLP update before the block's gate and full-length residual."""
         if plan.input_count == plan.output_count or self.mlp_diagnostic == "A":
             return mlp(x)
         if self.mlp_diagnostic is None or self.mlp_diagnostic == "B":
-            return plan.unmerge(mlp(plan.merge(x)))
+            merged = plan.merge(x)
+            update = plan.unmerge(mlp(merged))
+            if self.mlp_compensation is not None:
+                return self.mlp_compensation.predict(layer, x, plan, merged, update=update)
+            return update
 
         # C and D reuse the plan computed on this layer's modulated INPUT.
         # Never re-match on F(x) or use outputs from a different trajectory.
@@ -822,12 +833,15 @@ class TokenMerge:
         mean = plan.unmerge(plan.merge(full))
         bias = mean - plan.unmerge(mlp(plan.merge(x)).float())
         offset = 0
-        for role, counts in plan.role_counts.items():
+        for index, (role, counts) in enumerate(plan.role_counts.items()):
             end = offset + counts["original"]
             part = slice(offset, end)
             if role in ("output", "content"):
                 ref = full[:, part]
                 within = ref - mean[:, part]
+                if self.mlp_observer is not None:
+                    # Each callback sees one role, with its own local group indices.
+                    self.mlp_observer(layer, role, x[:, part], plan.parts[index][1], within)
                 energies = torch.stack((within.square().sum(), bias[:, part].square().sum(), ref.square().sum()))
                 self.mlp_errors.setdefault(role, []).append(energies.detach())
             else:
@@ -895,7 +909,7 @@ def _ff_forward(self, x, token_merge_layout=None):
         return self._token_merge_original_forward(x)
     controller = self._token_merge_controller
     plan = controller.plan(x, token_merge_layout, self._token_merge_layer, with_text=False)
-    return controller.apply_mlp(x, plan, self._token_merge_original_forward)
+    return controller.apply_mlp(x, plan, self._token_merge_original_forward, self._token_merge_layer)
 
 
 def _double_attention_forward(self, hidden_states, encoder_hidden_states=None, attention_mask=None,
@@ -973,7 +987,7 @@ def _single_mlp(self, x, plan):
         tokens = self.mlp_act_fn(tokens)
         return sliced_linear(self.to_out, tokens, columns=slice(self.inner_dim, None), include_bias=False)
 
-    return self._token_merge_controller.apply_mlp(x, plan, project)
+    return self._token_merge_controller.apply_mlp(x, plan, project, self._token_merge_layer)
 
 
 def _single_forward(self, hidden_states, attention_mask=None, image_rotary_emb=None,

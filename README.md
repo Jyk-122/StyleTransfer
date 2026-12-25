@@ -21,6 +21,8 @@
 
 **MLP 合并误差诊断**　[四组推理脚本、原尺寸拼图和误差统计](README_PATCHES.md#mlp-diagnostic)。仅 `infer.py` 支持 `--token-merge-mlp-diagnostic A|B|C|D`。固定 ToMeSD + cycle、MLP 和 attention 各 50%，比较 A 完整 MLP、B 常规合并、C 完整输出组内平均、D 补回组内差异。A 仍合并 text/style attention。
 
+**MLP 差分补偿**　[训练、验证和推理脚本](README_PATCHES.md#mlp-compensation)。`train_mlp_compensation.py` 在冻结的 D 组轨迹上一次拟合固定系数、逐通道系数和多个 rank 的低秩映射。推理用 `--mlp-compensation` 和独立补偿权重，同时补偿 content、output，保留原有风格 LoRA。
+
 推理加 `--visualize-datme` 可导出 [DaTMe 可视化诊断](README_PATCHES.md#datme-visualization)。打开输出目录下的 `datme/out_0_0/overview.png`，对照原图、生成结果和两路的空间重要性、角色、合并组大小与匹配距离。
 
 ## Introduction
