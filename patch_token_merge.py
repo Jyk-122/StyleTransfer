@@ -566,6 +566,10 @@ def sliced_linear(module, x, rows=slice(None), columns=slice(None), include_bias
 class TokenMerge:
     def __init__(self, config, selected_layers):
         self.options, self.selected_layers = config, selected_layers
+        self.mlp_schedule = config.get("mlp_schedule")
+        if self.mlp_schedule is not None and len(self.mlp_schedule) != len(selected_layers):
+            raise ValueError(f"--token-merge-mlp-schedule requires {len(selected_layers)} values "
+                             f"(double then single), got {len(self.mlp_schedule)}")
         self.geometry = {}
         self.text_geometry = {}
         self.last_counts = {}
@@ -576,7 +580,7 @@ class TokenMerge:
         self.mlp_diagnostic = config.get("mlp_diagnostic")
         self.mlp_observer = None  # Optional read-only fitting callback on the D trajectory.
         self.mlp_compensation = None
-        self.per_layer = self.destination != "fixed" and self.mlp_diagnostic != "A"
+        self.per_layer = self.destination != "fixed" and self.mlp_diagnostic != "A" and config["ratio_mlp"] > 0
         self.layer_index = {name: i for i, name in enumerate(selected_layers)}
         self.mlp_algorithm = "datme_spatial" if config["algorithm"] == "datme" else config["algorithm"]
         self.mlp_errors = {}
@@ -614,6 +618,8 @@ class TokenMerge:
             config.update(version=6, aggregation="mean", mlp_grouping=self.mlp_diagnostic != "A")
         if self.mlp_compensation is not None:
             config.update(version=7, mlp_compensation=self.mlp_compensation.spec)
+        if self.mlp_schedule is not None:
+            config.update(version=8, ratio_mlp_by_layer=dict(zip(self.selected_layers, self.mlp_schedule)))
         return config
 
     def stats(self):
@@ -641,6 +647,10 @@ class TokenMerge:
                     "D": "merged MLP plus within-group differences from full MLP"}[self.mlp_diagnostic]
             branches.append(f'MLP diagnostic {self.mlp_diagnostic}: {mode} '
                             f'(ToMeSD 50% groups, cycle, seed {self.options["destination_seed"]})')
+        elif self.mlp_schedule is not None:
+            branches.append(f'tomesd output/content MLP schedule (mean {self.options["ratio_mlp"]:.2%}, '
+                            f'cycle, seed {self.options["destination_seed"]}): '
+                            + ", ".join(f"{r:.2%}" for r in self.mlp_schedule))
         elif self.options["ratio_mlp"]:
             branches.append(f'{self.mlp_algorithm} targets {self.options["ratio_mlp"]:.2%} removal for output/content MLP')
             if self.per_layer:
@@ -657,6 +667,10 @@ class TokenMerge:
                 "removed_ratio": 1 - processed / count if count else 0.0}
 
     def _geometry(self, grid, ratio, device):
+        # Only ToMA changes the tile matrices with the ratio. All ToMeSD budgets
+        # can reuse the same source/destination geometry and per-tile capacity.
+        if self.options["algorithm"] != "toma":
+            ratio = 0.0
         key = (grid.height, grid.width, ratio, str(device))
         if key not in self.geometry:
             self.geometry[key] = _tile_geometry(grid.height, grid.width, ratio, device)
@@ -752,7 +766,11 @@ class TokenMerge:
 
     def plan(self, x, layout, layer, with_text, branch="mlp"):
         ratio = self.options[f"ratio_{branch}"]
-        if not ratio:
+        if branch == "mlp" and self.mlp_schedule is not None:
+            # Keep zero-ratio blocks in the cycle and token counts. They take
+            # the identity path below, including the original fused single block.
+            ratio = self.mlp_schedule[self.layer_index[layer]]
+        elif not ratio:
             return IdentityPlan(x.shape[1])
         if branch == "mlp" and layout.mlp_plans:
             plans = layout.mlp_plans[self.layer_index[layer]] if self.per_layer else layout.mlp_plans
@@ -1031,17 +1049,18 @@ def _single_forward(self, hidden_states, attention_mask=None, image_rotary_emb=N
 
 
 def attach_token_merge(model, algorithm="tomesd", ratio_mlp=0.0, ratio_attn=0.0, layers="all",
-                       *, mlp_destination="fixed", seed=0, mlp_diagnostic=None):
+                       *, mlp_destination="fixed", seed=0, mlp_diagnostic=None, mlp_schedule=None):
     """Attach after KV isolation and LoRA loading, before optimizer/profiling.
 
     model can be a pipeline or its DiT. Default covers all double/single blocks.
     Two zero ratios attach nothing. Each zero ratio disables its own branch.
     Attention targets text/style; optional MLP merging targets output/content.
+    Inference schedules specify MLP removal per double then single block, shared across timesteps.
     Inference-only A/B/C/D diagnostics require ToMeSD + cycle and both ratios 0.5.
     Compare fresh model instances; geometry/route state is not part of the checkpoint.
     """
     config = validate_token_merge_options(algorithm, ratio_mlp, ratio_attn, layers, mlp_destination, seed,
-                                          mlp_diagnostic=mlp_diagnostic)
+                                          mlp_diagnostic=mlp_diagnostic, mlp_schedule=mlp_schedule)
     if config is None:
         return None
     dit = getattr(model, "dit", model)
@@ -1060,7 +1079,7 @@ def attach_token_merge(model, algorithm="tomesd", ratio_mlp=0.0, ratio_attn=0.0,
     for i, block in enumerate(dit.transformer_blocks):
         if f"double_{i}" not in selected:
             continue
-        if ratio_mlp:
+        if ratio_mlp or mlp_schedule is not None:
             block._token_merge_original_forward = block.forward
             block.forward = MethodType(_double_forward, block)
             block.ff._token_merge_original_forward = block.ff.forward

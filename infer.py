@@ -52,7 +52,7 @@ def parser():
                    help="Active DiT base parameters in billions; all weights stay loaded. Requires --layer-prune-scores")
     p.add_argument("--token-prune", action="store_true",
                    help="Gather tokens using learned deterministic routers from the SAME --lora-path checkpoint")
-    add_token_merge_arguments(p)
+    add_token_merge_arguments(p, inference=True)
     p.add_argument("--token-merge-mlp-diagnostic", type=str.upper, choices=MLP_DIAGNOSTICS,
                    help="Inference only, requires tomesd + cycle with both ratios 0.5. "
                         "A: full MLP, B: normal merging, C: average full outputs by group, "
@@ -80,7 +80,7 @@ def _token_merge_kwargs(args):
     return dict(algorithm=args.token_merge_algorithm, ratio_mlp=args.token_merge_ratio_mlp,
                 ratio_attn=args.token_merge_ratio_attn, layers=args.token_merge_layers,
                 mlp_destination=args.token_merge_mlp_destination, seed=args.token_merge_seed,
-                mlp_diagnostic=args.token_merge_mlp_diagnostic)
+                mlp_diagnostic=args.token_merge_mlp_diagnostic, mlp_schedule=args.token_merge_mlp_schedule)
 
 
 def build_cases(args):
@@ -143,6 +143,16 @@ def save_outputs(output_dir, row, content, style, result, size):
 def main(argv=None):
     args = parser().parse_args(argv)
     merging = validate_token_merge_options(**_token_merge_kwargs(args))
+    if args.token_merge_mlp_schedule is not None:
+        # Check local model metadata even in --plan-only. The patch also checks the loaded DiT.
+        config_path = args.model_path.expanduser() / "transformer" / "config.json"
+        if config_path.is_file():
+            config = json.loads(config_path.read_text(encoding="utf-8"))
+            if "num_layers" in config and "num_single_layers" in config:
+                depth = config["num_layers"] + config["num_single_layers"]
+                if len(args.token_merge_mlp_schedule) != depth:
+                    raise ValueError(f"--token-merge-mlp-schedule requires {depth} values for this model, "
+                                     f"got {len(args.token_merge_mlp_schedule)}")
     if args.visualize_datme and (args.token_merge_algorithm not in DATME_ALGORITHMS or not args.token_merge_ratio_mlp):
         raise ValueError("--visualize-datme requires datme or datme_coverage and --token-merge-ratio-mlp > 0")
     if (args.layer_prune_scores is None) != (args.target_params_b is None):

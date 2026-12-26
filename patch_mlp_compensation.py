@@ -13,6 +13,8 @@ METHODS = ("fixed", "channel", "lowrank")
 
 
 def _check_merge_mode(merging):
+    if merging and merging.get("mlp_schedule") is not None:
+        raise ValueError("--mlp-compensation requires a uniform MLP ratio, without --token-merge-mlp-schedule")
     if (not merging or merging.get("mlp_diagnostic") is not None or merging["algorithm"] != "tomesd"
             or merging.get("mlp_destination") != "cycle"
             or (merging["ratio_mlp"], merging["ratio_attn"]) != (0.5, 0.5)):

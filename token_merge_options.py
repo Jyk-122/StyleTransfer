@@ -11,15 +11,21 @@ MLP_DESTINATIONS = ("fixed", "cycle", "random")
 MLP_DIAGNOSTICS = ("A", "B", "C", "D")
 
 
-def add_token_merge_arguments(parser):
+def add_token_merge_arguments(parser, *, inference=False):
     parser.add_argument("--token-merge-algorithm", choices=TOKEN_MERGE_ALGORITHMS, default="tomesd",
                         help="MLP algorithm (default: tomesd). Both DaTMe variants use global content-guided "
                              "ranking and spatial nearest neighbors. "
                              "datme_coverage prioritizes one destination per eligible 2x2 cell. "
                              "With tomesd or either DaTMe variant, attention uses ToMeSD. "
                              "toma and tomesd_mlerp support MLP only.")
-    parser.add_argument("--token-merge-ratio-mlp", type=float, default=0.0,
-                        help="Fraction of output/content tokens REMOVED before MLP; 0 disables MLP merging.")
+    mlp = parser.add_mutually_exclusive_group() if inference else parser
+    mlp.add_argument("--token-merge-ratio-mlp", type=float, default=0.0,
+                     help="Fraction of output/content tokens REMOVED before MLP; 0 disables MLP merging.")
+    if inference:
+        mlp.add_argument("--token-merge-mlp-schedule", type=float, nargs="+", metavar="RATIO",
+                         help="One MLP removal fraction per block in execution order (all double, then all single). "
+                              "Klein 4B takes 25 values in [0, 0.75]. Requires tomesd, cycle, all layers and "
+                              "--token-merge-ratio-attn 0.5. A zero keeps that block's full MLP.")
     parser.add_argument("--token-merge-mlp-destination", choices=MLP_DESTINATIONS, default="fixed",
                         help="MLP destinations for ToMeSD and DaTMe. fixed preserves previous experiments, "
                              "cycle rotates shuffled candidates, random samples independently per block. "
@@ -51,7 +57,7 @@ def _layer_terms(layers):
 
 
 def validate_token_merge_options(algorithm="tomesd", ratio_mlp=0.0, ratio_attn=0.0, layers="all",
-                                 mlp_destination="fixed", seed=0, *, mlp_diagnostic=None):
+                                 mlp_destination="fixed", seed=0, *, mlp_diagnostic=None, mlp_schedule=None):
     terms = _layer_terms(layers)
     algorithm = algorithm or "tomesd"
     if algorithm not in TOKEN_MERGE_ALGORITHMS:
@@ -68,6 +74,21 @@ def validate_token_merge_options(algorithm="tomesd", ratio_mlp=0.0, ratio_attn=0
             raise ValueError("Local ToMeSD keeps one anchor per 2x2 cell; its maximum ratio is 0.75")
     if ratio_attn and algorithm not in ("tomesd", *DATME_ALGORITHMS):
         raise ValueError("ToMeSD attention merging requires --token-merge-algorithm tomesd, datme or datme_coverage")
+    if mlp_schedule is not None:
+        if (algorithm, mlp_destination, ratio_attn, terms) != ("tomesd", "cycle", 0.5, ["all"]):
+            raise ValueError("--token-merge-mlp-schedule requires --token-merge-algorithm tomesd "
+                             "--token-merge-mlp-destination cycle --token-merge-ratio-attn 0.5 "
+                             "--token-merge-layers all")
+        if ratio_mlp or mlp_diagnostic is not None:
+            raise ValueError("Use --token-merge-mlp-schedule without a uniform MLP ratio or A/B/C/D diagnostic")
+        if not isinstance(mlp_schedule, (list, tuple)) or not mlp_schedule:
+            raise ValueError("--token-merge-mlp-schedule requires one ratio per block")
+        for index, ratio in enumerate(mlp_schedule):
+            if (not isinstance(ratio, (int, float)) or isinstance(ratio, bool)
+                    or not math.isfinite(ratio) or not 0 <= ratio <= 0.75):
+                raise ValueError(f"--token-merge-mlp-schedule block {index} requires a finite ratio in [0, 0.75]")
+        # Keep the scalar as the requested mean for summaries. Routing uses the full schedule.
+        ratio_mlp = math.fsum(mlp_schedule) / len(mlp_schedule)
     if mlp_diagnostic is not None:
         if mlp_diagnostic not in MLP_DIAGNOSTICS:
             raise ValueError("--token-merge-mlp-diagnostic must be A, B, C or D")
@@ -82,7 +103,9 @@ def validate_token_merge_options(algorithm="tomesd", ratio_mlp=0.0, ratio_attn=0
               "mlp_roles": ["output", "content"], "attn_roles": ["text", "style"], "window_size": 4}
     if mlp_diagnostic is not None:
         config["mlp_diagnostic"] = mlp_diagnostic
-    if ratio_mlp and mlp_destination != "fixed":
+    if mlp_schedule is not None:
+        config["mlp_schedule"] = list(map(float, mlp_schedule))
+    if (ratio_mlp or mlp_schedule is not None) and mlp_destination != "fixed":
         if algorithm == "toma":
             raise ValueError("ToMA selects its own representatives and requires --token-merge-mlp-destination fixed")
         config.update(mlp_destination=mlp_destination, destination_seed=seed)

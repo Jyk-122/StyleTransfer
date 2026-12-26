@@ -8,7 +8,7 @@
 | [`patch_kvcache.py`](README_KVCACHE.md#fixed-kv) | `attach_kvcache(pipe, training=False)` | 文本、风格、内容固定 t=0，第 0 步建立内容缓存，后续只算生成分支 | `--kv-mode on` |
 | `patch_layer_prune.py` | `attach_layer_prune(model, importance_path, target_params_b)` | 按重要性选择参与计算的层，跳过其余层 | `--layer-prune-scores` + `--target-params-b` |
 | `patch_token_prune.py` | `attach_token_prune(model, ...)` | 每层路由全部 token，gather 后计算完整 block，再 scatter 回原位置 | 训练 `--token-prune-keep-ratio`，推理 `--token-prune` |
-| `patch_token_merge.py` | `attach_token_merge(model, algorithm, ratio_mlp, ratio_attn, layers)` | attention 合并 text/style；可选 MLP 合并 output/content | `--token-merge-ratio-mlp` + `--token-merge-ratio-attn`，可选算法/层 |
+| `patch_token_merge.py` | `attach_token_merge(model, algorithm, ratio_mlp, ratio_attn, layers)` | attention 合并 text/style，MLP 可合并 output/content | `--token-merge-ratio-mlp` + `--token-merge-ratio-attn`，推理可用 [逐层 MLP 比例](#mlp-schedule) |
 | [`patch_mlp_compensation.py`](#mlp-compensation) | `attach_mlp_compensation(pipe, spec)` | 用 D 组拟合的线性映射补回两路 MLP 的组内差异 | `train_mlp_compensation.py` 拟合，`infer.py --mlp-compensation` 推理 |
 
 原 `style_kv_cache.py` 已改名；运行时属性仍叫 `pipe.style_kv_cache`，原有 `--style-kv-mode` 参数保持可用。
@@ -73,7 +73,7 @@ attention 仍用 ToMeSD 分别处理 text、style，保留完整的 content/outp
 | `--token-merge-ratio-attn` | `0.0` | text/style 在 Q/K/V 投影前各自的 token **减少**比例，0 关闭 |
 | `--token-merge-layers` | `all` | 两路共同的层选择，支持 `double`、`single` 或原始层号/范围 |
 
-仅推理支持 [`--token-merge-mlp-diagnostic`](#mlp-diagnostic) 和 [`--visualize-datme`](#datme-visualization)，默认均关闭。前者用于 ToMeSD + cycle 的四组对照，后者用于 MLP 比例大于 0 的两版 DaTMe。
+仅推理支持 [逐层 MLP 比例 `--token-merge-mlp-schedule`](#mlp-schedule)、[误差诊断 `--token-merge-mlp-diagnostic`](#mlp-diagnostic) 和 [DaTMe 可视化 `--visualize-datme`](#datme-visualization)，默认均关闭。
 
 两个比例都为 0 时不 attach merging 补丁，直接运行原模型路径。只设置一个非零比例时另一分支不合并。旧参数 `--token-merge-ratio` 已替换为 `--token-merge-ratio-mlp`；复现旧实验时设置 `--token-merge-ratio-attn 0`。
 
@@ -168,6 +168,8 @@ done
 
 每组分别启动 `profile` 和 `latency` 两次独立进程。每次复测更换 `MERGE_RUN_ROOT`，已成功的图片会被跳过。质量比较查看 `latency/<配置>/out_*_triplet.jpg`，放大检查细线、边界、材质和主体数量时用原始 `out_*.png`。量化评测使用 `manifest.jsonl`。
 
+<a id="merge-timing"></a>
+
 ### 缓存计时口径与汇总命令
 
 生成按风格组织，同一风格跨内容复用各时间步的 text/style KV。`--warmup-runs 1` 已为第一种风格建立缓存，预热不计入结果。每组 16 张正式输出预计为 **3 张冷缓存图片 + 13 张完全命中图片**。冷缓存图片为 `misses=步数, hits=0`，完全命中为 `misses=0, hits=步数`。
@@ -230,6 +232,83 @@ PY
 降时为负表示比未合并的同缓存基线更慢。用 `attn_text_style050` 衡量加入 MLP 合并后的净收益。同一算法内先比较 `fixed`、`cycle` 和 `random` 的画质、命中 DiT 和命中 pipeline 耗时。保持 `--seed` 不变，改 `MERGE_SEED` 并重跑公共配置可以检查结果对选点随机性的敏感程度。
 
 检查 DaTMe 组 `timing.json` 中的 `token_merge.samples[].datme`。`content_builds` 和 `output_builds` 统计每个角色的分组份数。`fixed` 各为 1，`reused_forwards` 为步数减 1。`cycle` 和 `random` 各为选中层数乘步数，全 25 层、2 步时各为 50，4 步时各为 100，`reused_forwards` 为 0。条件 prefill 不计入分组。`last_output_source` 仍为 `content`。MLP 减少 50% 时 `last_forward_mlp_tokens` 应显示 output 2304 → 1152、content 1024 → 512。
+
+<a id="mlp-schedule"></a>
+
+### ToMeSD + cycle 逐层 MLP 合并比例（仅推理）
+
+固定全部层的 text/style attention 各减少 50%，保持 content/output 的 Q/K/V 和 RoPE 完整。仅调整 MLP 的 token 数量。content 和 output 各自匹配，共用同一层的减少比例。每个去噪步用同一张比例表，cycle 仍按原始层序逐层换点，按当前特征重新匹配。
+
+`--token-merge-mlp-schedule` 接受用空格分隔的逐层比例，范围为 `[0, 0.75]`。Klein 4B 依次传入 `double_0`–`double_4`、`single_0`–`single_19` 共 25 个数。填 0 让该层执行完整 MLP，后续层的 cycle 序号保持不变。此参数与 `--token-merge-ratio-mlp`、A/B/C/D 诊断和差分补偿互斥。旧的统一比例用法保持不变。
+
+下面每列覆盖连续 5 层，表中的百分比表示**减少**比例。保护某层意味着让更多 token 进入该层 MLP。
+
+| 实验目录 | 0–4 双流 | 5–9 单流 | 10–14 单流 | 15–19 单流 | 20–24 单流 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `uniform` 统一 | 50% | 50% | 50% | 50% | 50% |
+| `protect_early` 保护浅层 | 37.5% | 37.5% | 50% | 62.5% | 62.5% |
+| `protect_late` 保护深层 | 62.5% | 62.5% | 50% | 37.5% | 37.5% |
+| `protect_ends` 保护首尾 | 37.5% | 56.25% | 62.5% | 56.25% | 37.5% |
+| `protect_middle` 保护中间 | 62.5% | 43.75% | 37.5% | 43.75% | 62.5% |
+| `protect_double` 保护双流 | 25% | 56.25% | 56.25% | 56.25% | 56.25% |
+
+以下 Bash 脚本可在项目根目录单独运行。修改模型、LoRA 和参考图路径。参考图为 `content_00.png`–`content_03.png`、`style_00.png`–`style_03.png`。复现当前两步实验时设 `MERGE_STEPS=2`，主验收用 4 步、CFG 1。正式复测换新目录，避免跳过已生成的图片。
+
+```bash
+set -euo pipefail
+export CUDA_VISIBLE_DEVICES=0
+MERGE_MODEL=/path/to/FLUX.2-klein-4B
+MERGE_LORA=/path/to/current_style_lora.safetensors
+MERGE_REFS=/path/to/validation_references
+MERGE_PROMPT_CACHE=""  # 有固定 prompt 缓存时填写 .safetensors 路径
+MERGE_STEPS=4
+MERGE_RUN_ROOT="./datasets/outputs/tomesd_cycle_layerwise_s${MERGE_STEPS}_run01"
+phases=(latency)  # 需要同时拆分 KV 建立与 DiT 耗时时改为 (latency profile)
+
+merge_common=(
+  --model-path "$MERGE_MODEL" --lora-path "$MERGE_LORA" --alpha 0.5
+  --references-dir "$MERGE_REFS" --content-count 4 --style-count 4
+  --height 768 --width 768
+  --content-height 512 --content-width 512 --style-height 512 --style-width 512
+  --device cuda --dtype bfloat16 --steps "$MERGE_STEPS" --cfg 1 --seed 0
+  --kv-mode off --style-kv-mode cached --warmup-runs 1
+  --token-merge-algorithm tomesd --token-merge-layers all
+  --token-merge-mlp-destination cycle --token-merge-seed 0 --token-merge-ratio-attn 0.5
+)
+if [[ -n "$MERGE_PROMPT_CACHE" ]]; then
+  merge_common+=(--prompt-embedding-path "$MERGE_PROMPT_CACHE")
+fi
+
+merge_cases=(
+  "uniform          0.5   0.5    0.5   0.5    0.5"
+  "protect_early    0.375 0.375  0.5   0.625  0.625"
+  "protect_late     0.625 0.625  0.5   0.375  0.375"
+  "protect_ends     0.375 0.5625 0.625 0.5625 0.375"
+  "protect_middle   0.625 0.4375 0.375 0.4375 0.625"
+  "protect_double   0.25  0.5625 0.5625 0.5625 0.5625"
+)
+for phase in "${phases[@]}"; do
+  phase_args=("${merge_common[@]}")
+  if [[ "$phase" == profile ]]; then
+    phase_args+=(--profile-components)
+  fi
+  for spec in "${merge_cases[@]}"; do
+    read -r name r0 r1 r2 r3 r4 <<< "$spec"
+    ratios=()
+    for r in "$r0" "$r1" "$r2" "$r3" "$r4"; do
+      ratios+=("$r" "$r" "$r" "$r" "$r")
+    done
+    python infer.py "${phase_args[@]}" --token-merge-mlp-schedule "${ratios[@]}" \
+      --output-dir "$MERGE_RUN_ROOT/$phase/$name"
+  done
+done
+```
+
+也可以直接编辑 `ratios` 数组中的任意一项，例如 `ratios[5]=0` 会关闭 `single_0` 的 MLP 合并。自定义比例时按需调整其他层以保持总预算。
+
+- **画质**　对照 `latency/uniform/out_1_0.png` 和其他目录下同名的原尺寸图片，重点检查轮廓、五官、衣物细线和人物数量。统一 50% 组等价于旧版 ToMeSD + cycle 的 B 组。
+- **预算**　六组均值都是 50%。按上述分辨率，每个去噪步跨 25 层累计处理 output 28,800 和 content 12,800，共 **41,600** 个 MLP token，不含条件预填充。`token_merge.json` 的 `ratio_mlp_by_layer` 记录各层设置，`ratio_mlp` 为算术平均值。`timing.json` 的 `token_merge.samples[].last_forward_mlp_tokens` 记录最后一步每层每路的实际数量。
+- **速度**　相同 token 总数也可能有不同耗时。先看 `latency` 轮的 `style_kv_cache.mean_warm_pipeline_seconds`。启用两轮时可直接在同一 Bash 会话中运行[缓存计时汇总命令](#merge-timing)，以第一行 `uniform` 为基准，分别比较 KV 建立、命中 DiT、冷缓存和命中 pipeline 耗时。
 
 <a id="mlp-diagnostic"></a>
 

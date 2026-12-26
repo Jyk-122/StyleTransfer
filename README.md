@@ -17,7 +17,9 @@
 
 **ToMeSD 与 DaTMe 逐层选择 MLP Destination**　[推理、耗时对照与 LoRA 续训脚本](README_PATCHES.md#mlp-destinations)。训练和推理加 `--token-merge-mlp-destination cycle --token-merge-seed 0` 即可在每个去噪步打乱候选，逐层轮换。用 `random` 对照逐层独立随机抽样，省略参数或写 `fixed` 可复现旧策略。
 
-用 `--token-merge-algorithm` 选择 `tomesd`（2×2 选点，4×4 内特征匹配）、`datme`（保护 content 高分位置，全局空间最近邻）或 `datme_coverage`（额外约束 2×2 覆盖）。50% 实验统一加 `--token-merge-ratio-mlp 0.5 --token-merge-ratio-attn 0.5 --kv-mode off`。推理搭配 `--style-kv-mode cached`，训练搭配 `--style-kv-mode isolated`。Attention 只合并 text/style。
+用 `--token-merge-algorithm` 选择 `tomesd`（2×2 选点，4×4 内特征匹配）、`datme`（保护 content 高分位置，全局空间最近邻）或 `datme_coverage`（额外约束 2×2 覆盖）。各层统一 50% 时加 `--token-merge-ratio-mlp 0.5 --token-merge-ratio-attn 0.5 --kv-mode off`。推理搭配 `--style-kv-mode cached`，训练搭配 `--style-kv-mode isolated`。Attention 只合并 text/style。
+
+**逐层指定 MLP 合并比例**　[六组等预算推理脚本与耗时对照](README_PATCHES.md#mlp-schedule)。仅 `infer.py` 支持 `--token-merge-mlp-schedule`，依次传入 5 个双流层和 20 个单流层的减少比例。固定 ToMeSD + cycle 和 text/style attention 50%，比较统一 50% 与保护浅层、深层、首尾、中间、双流层的五种方案。
 
 **MLP 合并误差诊断**　[四组推理脚本、原尺寸拼图和误差统计](README_PATCHES.md#mlp-diagnostic)。仅 `infer.py` 支持 `--token-merge-mlp-diagnostic A|B|C|D`。固定 ToMeSD + cycle、MLP 和 attention 各 50%，比较 A 完整 MLP、B 常规合并、C 完整输出组内平均、D 补回组内差异。A 仍合并 text/style attention。
 
