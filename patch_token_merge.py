@@ -11,6 +11,7 @@ Attention merging uses ToMeSD and each representative's original RoPE position.
 Attention merges text/style separately; output/content attention stays full length.
 Optional MLP merging still targets output/content. A fitted correction can be
 attached separately without changing the DiT parameters.
+Scheduled ToMeSD inference can recover MLP updates by local two-representative interpolation.
 Inference diagnostics A-D separate group-mean bias from lost within-group updates.
 References and deliberate adaptations are documented in README_PATCHES.md.
 """
@@ -30,6 +31,7 @@ from token_merge_options import DATME_ALGORITHMS, validate_token_merge_options, 
 
 
 MLERP_EPS = 1e-6
+LOCAL_LINEAR_EPS = 1e-6
 DATME_SCALE = 4
 DATME_DISTANCE_CHUNK_PAIRS = 1 << 20
 
@@ -138,6 +140,64 @@ class HardPlan:
         if self.representatives is None or self.representatives.shape[0] != 1:
             raise ValueError("Attention merging needs original representative positions and batch size 1")
         return self.representatives[0].to(device)
+
+
+def _local_linear_weights(tokens, groups):
+    """Return secondary compact indices and signed weights for independent tiles.
+
+    tokens: [batch, tiles, positions, channels], groups: [batch, tiles, positions].
+    Group centroids are indexed by each member's position, so repeated columns
+    denote the same candidate. All pairwise work stays within at most 16 positions.
+    """
+    # Center each tile to avoid subtracting large, nearly equal dot products.
+    # A single Gram matrix avoids materializing [positions, candidates, channels].
+    x = tokens.float()
+    x = x - x.mean(dim=-2, keepdim=True)
+    gram = x @ x.transpose(-2, -1)
+    same = groups.unsqueeze(-1) == groups.unsqueeze(-2)
+    avg = same.float()
+    avg = avg / avg.sum(dim=-1, keepdim=True)
+    cross = gram @ avg.transpose(-2, -1)  # <x_i, mu_B>
+    centers = avg @ cross                 # <mu_A, mu_B>
+    norm = centers.diagonal(dim1=-2, dim2=-1)
+    scale = norm.unsqueeze(-1) + norm.unsqueeze(-2)
+    distance2 = scale - 2 * centers
+    invalid = same | (distance2 <= LOCAL_LINEAR_EPS * scale.clamp_min(1.0))
+    inverse = distance2.masked_fill(invalid, torch.inf).reciprocal()
+
+    # p[i,B] = <x_i - mu_A, mu_B - mu_A>. Maximize the mean squared length
+    # explained by this direction over ALL members of A, using one B per group.
+    p = cross - centers
+    p = p - p.diagonal(dim1=-2, dim2=-1).unsqueeze(-1)
+    scores = (avg @ p.square()) * inverse
+    best = scores.argmax(dim=-1, keepdim=True)
+    alpha = p.gather(-1, best) * inverse.gather(-1, best)
+    # Remove rounding drift and limit extrapolation to one representative gap.
+    # A shared scale preserves the zero sum. Singletons and degenerate groups get zero.
+    alpha = alpha - avg @ alpha
+    peak = torch.where(same, alpha.abs().transpose(-2, -1), 0.).amax(dim=-1, keepdim=True)
+    alpha = alpha / peak.clamp_min(1.0)
+    return groups.gather(-1, best.squeeze(-1)), alpha.squeeze(-1)
+
+
+class LocalLinearPlan(HardPlan):
+    """Keep the original ToMeSD means. Only interpolate when restoring the MLP result."""
+
+    def __init__(self, x, tiles, group, output_count, representatives):
+        super().__init__(group, output_count, representatives=representatives)
+        self.secondary = torch.empty_like(group)
+        self.alpha = torch.empty_like(group, dtype=torch.float32)
+        with torch.autocast(device_type=x.device.type, enabled=False):
+            for src, dst in tiles:
+                ids = torch.cat((src, dst), dim=-1)
+                secondary, alpha = _local_linear_weights(x[:, ids], group[:, ids])
+                self.secondary[:, ids] = secondary
+                self.alpha[:, ids] = alpha
+
+    def unmerge(self, x):
+        primary = super().unmerge(x)
+        other = x.gather(1, self.secondary[..., None].expand(-1, -1, x.shape[-1]))
+        return torch.lerp(primary, other, self.alpha.to(x.dtype).unsqueeze(-1))
 
 
 class MatrixPlan:
@@ -458,7 +518,7 @@ def datme_groups(importance, ratio, *, destination_cell_size=None, capture=None,
 
 
 @torch.no_grad()
-def tomesd_plan(x, groups, remove_count, *, mlerp=False):
+def tomesd_plan(x, groups, remove_count, *, mlerp=False, local_linear=False):
     scores, sources, destinations = [], [], []
     metric = F.normalize(x.float(), dim=-1)
     for src, dst in groups:
@@ -481,6 +541,8 @@ def tomesd_plan(x, groups, remove_count, *, mlerp=False):
     kept = (positions + dropped * n).argsort(dim=1)[:, :n - remove_count]
     group = torch.zeros_like(positions).scatter(1, kept, positions[:, :n - remove_count])
     group.scatter_(1, src, group.gather(1, dst))
+    if local_linear:
+        return LocalLinearPlan(x, groups, group, n - remove_count, kept)
     return HardPlan(group, n - remove_count, mlerp=mlerp, representatives=kept)
 
 
@@ -567,6 +629,7 @@ class TokenMerge:
     def __init__(self, config, selected_layers):
         self.options, self.selected_layers = config, selected_layers
         self.mlp_schedule = config.get("mlp_schedule")
+        self.mlp_unmerge = config.get("mlp_unmerge", "broadcast")
         if self.mlp_schedule is not None and len(self.mlp_schedule) != len(selected_layers):
             raise ValueError(f"--token-merge-mlp-schedule requires {len(selected_layers)} values "
                              f"(double then single), got {len(self.mlp_schedule)}")
@@ -620,6 +683,9 @@ class TokenMerge:
             config.update(version=7, mlp_compensation=self.mlp_compensation.spec)
         if self.mlp_schedule is not None:
             config.update(version=8, ratio_mlp_by_layer=dict(zip(self.selected_layers, self.mlp_schedule)))
+        if self.mlp_unmerge == "local_linear":
+            config.update(version=9, local_linear=dict(selection="max_projected_energy",
+                                                      distance_epsilon=LOCAL_LINEAR_EPS, group_max_abs_alpha=1.0))
         return config
 
     def stats(self):
@@ -649,7 +715,7 @@ class TokenMerge:
                             f'(ToMeSD 50% groups, cycle, seed {self.options["destination_seed"]})')
         elif self.mlp_schedule is not None:
             branches.append(f'tomesd output/content MLP schedule (mean {self.options["ratio_mlp"]:.2%}, '
-                            f'cycle, seed {self.options["destination_seed"]}): '
+                            f'cycle, seed {self.options["destination_seed"]}, unmerge {self.mlp_unmerge}): '
                             + ", ".join(f"{r:.2%}" for r in self.mlp_schedule))
         elif self.options["ratio_mlp"]:
             branches.append(f'{self.mlp_algorithm} targets {self.options["ratio_mlp"]:.2%} removal for output/content MLP')
@@ -801,7 +867,8 @@ class TokenMerge:
                 remove = min(int(ratio * grid.count), capacity)
                 if branch == "attn" or self.options["algorithm"] in ("tomesd", "tomesd_mlerp"):
                     plan = (tomesd_plan(segment, hard_groups, remove,
-                                        mlerp=self.options["algorithm"] == "tomesd_mlerp")
+                                        mlerp=self.options["algorithm"] == "tomesd_mlerp",
+                                        local_linear=branch == "mlp" and self.mlp_unmerge == "local_linear")
                             if remove else IdentityPlan(grid.count))
                 elif self.options["algorithm"] == "toma":
                     plan = toma_plan(segment, matrix_groups)
@@ -1049,18 +1116,21 @@ def _single_forward(self, hidden_states, attention_mask=None, image_rotary_emb=N
 
 
 def attach_token_merge(model, algorithm="tomesd", ratio_mlp=0.0, ratio_attn=0.0, layers="all",
-                       *, mlp_destination="fixed", seed=0, mlp_diagnostic=None, mlp_schedule=None):
+                       *, mlp_destination="fixed", seed=0, mlp_diagnostic=None, mlp_schedule=None,
+                       mlp_unmerge="broadcast"):
     """Attach after KV isolation and LoRA loading, before optimizer/profiling.
 
     model can be a pipeline or its DiT. Default covers all double/single blocks.
     Two zero ratios attach nothing. Each zero ratio disables its own branch.
     Attention targets text/style; optional MLP merging targets output/content.
     Inference schedules specify MLP removal per double then single block, shared across timesteps.
+    Set mlp_unmerge="local_linear" with a schedule for signed local interpolation after MLP.
     Inference-only A/B/C/D diagnostics require ToMeSD + cycle and both ratios 0.5.
     Compare fresh model instances; geometry/route state is not part of the checkpoint.
     """
     config = validate_token_merge_options(algorithm, ratio_mlp, ratio_attn, layers, mlp_destination, seed,
-                                          mlp_diagnostic=mlp_diagnostic, mlp_schedule=mlp_schedule)
+                                          mlp_diagnostic=mlp_diagnostic, mlp_schedule=mlp_schedule,
+                                          mlp_unmerge=mlp_unmerge)
     if config is None:
         return None
     dit = getattr(model, "dit", model)

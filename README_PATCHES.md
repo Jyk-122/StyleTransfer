@@ -73,7 +73,7 @@ attention 仍用 ToMeSD 分别处理 text、style，保留完整的 content/outp
 | `--token-merge-ratio-attn` | `0.0` | text/style 在 Q/K/V 投影前各自的 token **减少**比例，0 关闭 |
 | `--token-merge-layers` | `all` | 两路共同的层选择，支持 `double`、`single` 或原始层号/范围 |
 
-仅推理支持 [逐层 MLP 比例 `--token-merge-mlp-schedule`](#mlp-schedule)、[误差诊断 `--token-merge-mlp-diagnostic`](#mlp-diagnostic) 和 [DaTMe 可视化 `--visualize-datme`](#datme-visualization)，默认均关闭。
+仅推理支持 [逐层 MLP 比例 `--token-merge-mlp-schedule`](#mlp-schedule)、[双代表插值 `--token-merge-mlp-unmerge local_linear`](#mlp-unmerge)、[误差诊断 `--token-merge-mlp-diagnostic`](#mlp-diagnostic) 和 [DaTMe 可视化 `--visualize-datme`](#datme-visualization)，默认均关闭。
 
 两个比例都为 0 时不 attach merging 补丁，直接运行原模型路径。只设置一个非零比例时另一分支不合并。旧参数 `--token-merge-ratio` 已替换为 `--token-merge-ratio-mlp`；复现旧实验时设置 `--token-merge-ratio-attn 0`。
 
@@ -309,6 +309,73 @@ done
 - **画质**　对照 `latency/uniform/out_1_0.png` 和其他目录下同名的原尺寸图片，重点检查轮廓、五官、衣物细线和人物数量。统一 50% 组等价于旧版 ToMeSD + cycle 的 B 组。
 - **预算**　六组均值都是 50%。按上述分辨率，每个去噪步跨 25 层累计处理 output 28,800 和 content 12,800，共 **41,600** 个 MLP token，不含条件预填充。`token_merge.json` 的 `ratio_mlp_by_layer` 记录各层设置，`ratio_mlp` 为算术平均值。`timing.json` 的 `token_merge.samples[].last_forward_mlp_tokens` 记录最后一步每层每路的实际数量。
 - **速度**　相同 token 总数也可能有不同耗时。先看 `latency` 轮的 `style_kv_cache.mean_warm_pipeline_seconds`。启用两轮时可直接在同一 Bash 会话中运行[缓存计时汇总命令](#merge-timing)，以第一行 `uniform` 为基准，分别比较 KV 建立、命中 DiT、冷缓存和命中 pipeline 耗时。
+
+<a id="mlp-unmerge"></a>
+
+### 双代表局部线性插值与广播对照（仅推理）
+
+固定 ToMeSD + cycle、text/style attention 各减少 50% 和 MLP `descending_linear`。按原始执行顺序，每 5 层的 MLP 减少比例依次为 **75%、62.5%、50%、37.5%、25%**。content 和 output 分开匹配、选代表和恢复。两组沿用相同的均值合并、MLP、gate 和残差路径。KV 建立、attention 和 RoPE 逻辑保持不变。
+
+| `--token-merge-mlp-unmerge` | 每个原始位置收到的 MLP 更新 |
+| --- | --- |
+| `broadcast`（默认） | 同组位置都收到本组代表的输出 `y_A` |
+| `local_linear` | 在同一个 4×4 窗口内选第二个代表 B，每个位置收到 `y_A + α_i (y_B - y_A)` |
+
+对照脚本可在项目根目录的 Bash 中单独运行。修改模型、LoRA 和参考图路径。参考图为 `content_00.png`–`content_03.png` 和 `style_00.png`–`style_03.png`。复现两步实验时改为 `MERGE_STEPS=2`，主验收用 4 步、CFG 1。跑已有配比时也可在原命令上加 `--token-merge-mlp-unmerge local_linear` 并更换输出目录。
+
+```bash
+set -euo pipefail
+export CUDA_VISIBLE_DEVICES=0
+MERGE_MODEL=/path/to/FLUX.2-klein-4B
+MERGE_LORA=/path/to/current_style_lora.safetensors
+MERGE_REFS=/path/to/validation_references
+MERGE_PROMPT_CACHE=""  # 可填固定提示词缓存 .safetensors
+MERGE_STEPS=4
+MERGE_RUN_ROOT="./datasets/outputs/tomesd_cycle_descending_linear_unmerge_s${MERGE_STEPS}_run01"
+phases=(latency)  # 同时测量 KV 建立和命中 DiT 时改为 (latency profile)
+merge_cases=(broadcast local_linear)
+descending_linear=(
+  0.75  0.75  0.75  0.75  0.75
+  0.625 0.625 0.625 0.625 0.625
+  0.5   0.5   0.5   0.5   0.5
+  0.375 0.375 0.375 0.375 0.375
+  0.25  0.25  0.25  0.25  0.25
+)
+merge_common=(
+  --model-path "$MERGE_MODEL" --lora-path "$MERGE_LORA" --alpha 0.5
+  --references-dir "$MERGE_REFS" --content-count 4 --style-count 4
+  --height 768 --width 768
+  --content-height 512 --content-width 512 --style-height 512 --style-width 512
+  --device cuda --dtype bfloat16 --steps "$MERGE_STEPS" --cfg 1 --seed 0
+  --kv-mode off --style-kv-mode cached --warmup-runs 1
+  --token-merge-algorithm tomesd --token-merge-layers all --token-merge-seed 0
+  --token-merge-mlp-destination cycle --token-merge-ratio-attn 0.5
+  --token-merge-mlp-schedule "${descending_linear[@]}"
+)
+if [[ -n "$MERGE_PROMPT_CACHE" ]]; then
+  merge_common+=(--prompt-embedding-path "$MERGE_PROMPT_CACHE")
+fi
+for phase in "${phases[@]}"; do
+  phase_args=("${merge_common[@]}")
+  if [[ "$phase" == profile ]]; then
+    phase_args+=(--profile-components)
+  fi
+  for mode in "${merge_cases[@]}"; do
+    python infer.py "${phase_args[@]}" --token-merge-mlp-unmerge "$mode" \
+      --output-dir "$MERGE_RUN_ROOT/$phase/$mode"
+  done
+done
+```
+
+对照 `latency/broadcast/` 和 `latency/local_linear/` 下同名的原尺寸 `out_*.png`，重点检查眼睛、发丝、衣物纹理及描边是否清晰，有无重影。两组每个去噪步各处理 41,600 个 MLP token。插值额外计算局部内积、选取第二代表并读取其输出。查看 `timing.json` 的 `style_kv_cache.mean_warm_pipeline_seconds` 比较命中时延。启用两轮时，在同一 Bash 会话执行[缓存计时汇总命令](#merge-timing)，首行基准为 `broadcast`。
+
+#### 插值系数如何确定
+
+1. 对当前层的 MLP 输入 `x_i`，记组均值为 `μ_A`，压缩后的 MLP 输出为 `y_A = F(μ_A)`。同一角色、同一窗口中其他已保留的组均可作为候选 B，包括只含一个 token 的组。
+2. 对每个候选计算 `d = μ_B - μ_A` 和 `p_i = (x_i - μ_A) · d`。选择使 `mean_A(p_i²) / ‖d‖²` 最大的 B，整组共用它。计算只用窗口内的 FP32 内积矩阵，最大为 16×16。
+3. 取 `α_i = p_i / ‖d‖²`，允许负值。先减去组内系数均值以消除数值偏差，再统一除以 `max(1, max_A |α_i|)`，限制外推并在舍入前保持组内平均更新为 `y_A`。若 A 只有一个 token，或所有候选方向都过短，则沿用广播。
+
+`local_linear` 要求使用[逐层比例](#mlp-schedule)，至少一层比例非零。MLP 比例为 0 的层保持完整计算。无需补偿权重，不与 A/B/C/D 诊断或 `--mlp-compensation` 同用。可在 `token_merge.json` 核对 `mlp_unmerge` 和 `ratio_mlp_by_layer`。
 
 <a id="mlp-diagnostic"></a>
 
@@ -634,7 +701,7 @@ cached 模式在每层条件 prefill 中执行 text/style merging，保存压缩
 ### 记录与性能口径
 
 - `infer_config.json`、`manifest.jsonl` 记录算法、两个比例及层选择；实现文件哈希参与实验身份。
-- `token_merge.json` 记录实际层号、分支角色、匹配方式、RoPE 与条件 KV 压缩策略。`fixed` 沿用原配置格式。逐层模式记录 `version=5`、`mlp_destination`、`destination_seed` 和 `pattern_reuse=false`。两版 DaTMe 都使用 `datme_ranking=global_per_role`、`datme_matching=global_spatial_nearest` 和 `window_size=null`。空间覆盖版额外记录 `datme_destination_cell_size=2`。同时开启 attention 时，`attn_window_size=4` 仅用于 style 的 ToMeSD。不同算法的实验和续训目录请单独保留。两个比例都为零时没有 merging 报告。
+- `token_merge.json` 记录实际层号、分支角色、匹配方式、RoPE 与条件 KV 压缩策略。`fixed` 沿用原配置格式。逐层选点记录 `mlp_destination`、`destination_seed` 和 `pattern_reuse=false`。逐层比例下，广播使用 `version=8`，双代表插值使用 `version=9` 并在 `local_linear` 中记录第二代表的选择规则、距离阈值和系数上限。两版 DaTMe 都使用 `datme_ranking=global_per_role`、`datme_matching=global_spatial_nearest` 和 `window_size=null`。空间覆盖版额外记录 `datme_destination_cell_size=2`。同时开启 attention 时，`attn_window_size=4` 仅用于 style 的 ToMeSD。不同算法的实验和续训目录请单独保留。两个比例都为零时没有 merging 报告。
 - `infer_state.json`、`timing.json` 用 `last_forward_attn_tokens` / `last_forward_mlp_tokens` 记录最后一次动态 DiT forward 的原始/实际数量；缓存命中时 attention 中的 output/content 数量应完全相同。`cached_condition_attn_tokens` 保留最近一次 prefill 的 text/style 原始/合并后数量，避免热缓存报告丢失条件压缩信息。KV 报告的 `bytes` 按实际短缓存张量统计。
 - profiler 将独立 attention 的匹配、merge/unmerge、RoPE 和核心计算计入 `attention_core_and_layout`，Q/K/V 与输出投影计入 `attention_projections`。独立 MLP 的匹配、merge/unmerge 和投影计入 `mlp_unfused`。
 - MLP=0 的热缓存路径保留单流融合投影，耗时计入原 fused 分类；条件 prefill 的拆分投影按对应分支计时。矩阵 FLOPs 分摊的分支估算不等于独立实测延迟。

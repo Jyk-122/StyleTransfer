@@ -21,6 +21,8 @@
 
 **逐层指定 MLP 合并比例**　[六组等预算推理脚本与耗时对照](README_PATCHES.md#mlp-schedule)。仅 `infer.py` 支持 `--token-merge-mlp-schedule`，依次传入 5 个双流层和 20 个单流层的减少比例。固定 ToMeSD + cycle 和 text/style attention 50%，比较统一 50% 与保护浅层、深层、首尾、中间、双流层的五种方案。
 
+**双代表局部线性插值**　[广播与插值对照脚本](README_PATCHES.md#mlp-unmerge)。仅推理使用 `--token-merge-mlp-unmerge broadcast|local_linear`，默认广播。脚本固定 ToMeSD + cycle、MLP `descending_linear` 和 text/style attention 50%，对比两种 MLP 输出恢复方式的画质与耗时。
+
 **MLP 合并误差诊断**　[四组推理脚本、原尺寸拼图和误差统计](README_PATCHES.md#mlp-diagnostic)。仅 `infer.py` 支持 `--token-merge-mlp-diagnostic A|B|C|D`。固定 ToMeSD + cycle、MLP 和 attention 各 50%，比较 A 完整 MLP、B 常规合并、C 完整输出组内平均、D 补回组内差异。A 仍合并 text/style attention。
 
 **MLP 差分补偿**　[训练、验证和推理脚本](README_PATCHES.md#mlp-compensation)。`train_mlp_compensation.py` 在冻结的 D 组轨迹上一次拟合固定系数、逐通道系数和多个 rank 的低秩映射。推理用 `--mlp-compensation` 和独立补偿权重，同时补偿 content、output，保留原有风格 LoRA。

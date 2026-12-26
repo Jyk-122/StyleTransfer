@@ -80,7 +80,8 @@ def _token_merge_kwargs(args):
     return dict(algorithm=args.token_merge_algorithm, ratio_mlp=args.token_merge_ratio_mlp,
                 ratio_attn=args.token_merge_ratio_attn, layers=args.token_merge_layers,
                 mlp_destination=args.token_merge_mlp_destination, seed=args.token_merge_seed,
-                mlp_diagnostic=args.token_merge_mlp_diagnostic, mlp_schedule=args.token_merge_mlp_schedule)
+                mlp_diagnostic=args.token_merge_mlp_diagnostic, mlp_schedule=args.token_merge_mlp_schedule,
+                mlp_unmerge=args.token_merge_mlp_unmerge)
 
 
 def build_cases(args):
