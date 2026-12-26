@@ -19,14 +19,14 @@ def add_token_merge_arguments(parser, *, inference=False):
                              "datme_coverage prioritizes one destination per eligible 2x2 cell. "
                              "With tomesd or either DaTMe variant, attention uses ToMeSD. "
                              "toma and tomesd_mlerp support MLP only.")
-    mlp = parser.add_mutually_exclusive_group() if inference else parser
+    mlp = parser.add_mutually_exclusive_group()
     mlp.add_argument("--token-merge-ratio-mlp", type=float, default=0.0,
                      help="Fraction of output/content tokens REMOVED before MLP; 0 disables MLP merging.")
+    mlp.add_argument("--token-merge-mlp-schedule", type=float, nargs="+", metavar="RATIO",
+                     help="One MLP removal fraction per block in execution order (all double, then all single). "
+                          "Klein 4B takes 25 values in [0, 0.75]. Requires tomesd, cycle, all layers and "
+                          "--token-merge-ratio-attn 0.5. A zero keeps that block's full MLP.")
     if inference:
-        mlp.add_argument("--token-merge-mlp-schedule", type=float, nargs="+", metavar="RATIO",
-                         help="One MLP removal fraction per block in execution order (all double, then all single). "
-                              "Klein 4B takes 25 values in [0, 0.75]. Requires tomesd, cycle, all layers and "
-                              "--token-merge-ratio-attn 0.5. A zero keeps that block's full MLP.")
         parser.add_argument("--token-merge-mlp-unmerge", choices=MLP_UNMERGE_MODES, default="broadcast",
                             help="MLP output recovery. local_linear uses two representatives in the same "
                                  "4x4 tile and requires --token-merge-mlp-schedule. Default: broadcast.")

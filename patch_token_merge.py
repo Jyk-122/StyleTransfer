@@ -1123,8 +1123,8 @@ def attach_token_merge(model, algorithm="tomesd", ratio_mlp=0.0, ratio_attn=0.0,
     model can be a pipeline or its DiT. Default covers all double/single blocks.
     Two zero ratios attach nothing. Each zero ratio disables its own branch.
     Attention targets text/style; optional MLP merging targets output/content.
-    Inference schedules specify MLP removal per double then single block, shared across timesteps.
-    Set mlp_unmerge="local_linear" with a schedule for signed local interpolation after MLP.
+    Training and inference share one MLP schedule in double then single block order at all timesteps.
+    Inference can set mlp_unmerge="local_linear" for signed local interpolation after MLP.
     Inference-only A/B/C/D diagnostics require ToMeSD + cycle and both ratios 0.5.
     Compare fresh model instances; geometry/route state is not part of the checkpoint.
     """

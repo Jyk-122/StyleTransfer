@@ -8,7 +8,7 @@
 | [`patch_kvcache.py`](README_KVCACHE.md#fixed-kv) | `attach_kvcache(pipe, training=False)` | 文本、风格、内容固定 t=0，第 0 步建立内容缓存，后续只算生成分支 | `--kv-mode on` |
 | `patch_layer_prune.py` | `attach_layer_prune(model, importance_path, target_params_b)` | 按重要性选择参与计算的层，跳过其余层 | `--layer-prune-scores` + `--target-params-b` |
 | `patch_token_prune.py` | `attach_token_prune(model, ...)` | 每层路由全部 token，gather 后计算完整 block，再 scatter 回原位置 | 训练 `--token-prune-keep-ratio`，推理 `--token-prune` |
-| `patch_token_merge.py` | `attach_token_merge(model, algorithm, ratio_mlp, ratio_attn, layers)` | attention 合并 text/style，MLP 可合并 output/content | `--token-merge-ratio-mlp` + `--token-merge-ratio-attn`，推理可用 [逐层 MLP 比例](#mlp-schedule) |
+| `patch_token_merge.py` | `attach_token_merge(model, algorithm, ratio_mlp, ratio_attn, layers)` | attention 合并 text/style，MLP 可合并 output/content | `--token-merge-ratio-attn` 搭配 `--token-merge-ratio-mlp` 或 [逐层 MLP 比例](#mlp-schedule) |
 | [`patch_mlp_compensation.py`](#mlp-compensation) | `attach_mlp_compensation(pipe, spec)` | 用 D 组拟合的线性映射补回两路 MLP 的组内差异 | `train_mlp_compensation.py` 拟合，`infer.py --mlp-compensation` 推理 |
 
 原 `style_kv_cache.py` 已改名；运行时属性仍叫 `pipe.style_kv_cache`，原有 `--style-kv-mode` 参数保持可用。
@@ -68,12 +68,13 @@ attention 仍用 ToMeSD 分别处理 text、style，保留完整的 content/outp
 | --- | --- | --- |
 | `--token-merge-algorithm` | `tomesd` | MLP 选 `datme`、`datme_coverage` 或 `tomesd` 时均可搭配 ToMeSD attention。`toma` / `tomesd_mlerp` 仅支持 MLP |
 | `--token-merge-ratio-mlp` | `0.0` | output/content 各自的 MLP token **减少**比例。DaTMe 支持 `[0, 1)`，0 关闭 |
+| [`--token-merge-mlp-schedule`](#mlp-schedule) | 未设置 | 训练和推理按执行顺序逐层指定 MLP 减少比例，与 `--token-merge-ratio-mlp` 互斥 |
 | `--token-merge-mlp-destination` | `fixed` | `fixed`、`cycle` 或 `random`。仅影响 MLP。`tomesd_mlerp` 也支持逐层选点，`toma` 只支持 `fixed` |
 | `--token-merge-seed` | `0` | 逐层选点的随机种子，保持生图 seed 不变可单独复测选点的影响 |
 | `--token-merge-ratio-attn` | `0.0` | text/style 在 Q/K/V 投影前各自的 token **减少**比例，0 关闭 |
 | `--token-merge-layers` | `all` | 两路共同的层选择，支持 `double`、`single` 或原始层号/范围 |
 
-仅推理支持 [逐层 MLP 比例 `--token-merge-mlp-schedule`](#mlp-schedule)、[双代表插值 `--token-merge-mlp-unmerge local_linear`](#mlp-unmerge)、[误差诊断 `--token-merge-mlp-diagnostic`](#mlp-diagnostic) 和 [DaTMe 可视化 `--visualize-datme`](#datme-visualization)，默认均关闭。
+仅推理支持 [双代表插值 `--token-merge-mlp-unmerge local_linear`](#mlp-unmerge)、[误差诊断 `--token-merge-mlp-diagnostic`](#mlp-diagnostic) 和 [DaTMe 可视化 `--visualize-datme`](#datme-visualization)，默认均关闭。
 
 两个比例都为 0 时不 attach merging 补丁，直接运行原模型路径。只设置一个非零比例时另一分支不合并。旧参数 `--token-merge-ratio` 已替换为 `--token-merge-ratio-mlp`；复现旧实验时设置 `--token-merge-ratio-attn 0`。
 
@@ -235,9 +236,9 @@ PY
 
 <a id="mlp-schedule"></a>
 
-### ToMeSD + cycle 逐层 MLP 合并比例（仅推理）
+### ToMeSD + cycle 逐层 MLP 合并比例
 
-固定全部层的 text/style attention 各减少 50%，保持 content/output 的 Q/K/V 和 RoPE 完整。仅调整 MLP 的 token 数量。content 和 output 各自匹配，共用同一层的减少比例。每个去噪步用同一张比例表，cycle 仍按原始层序逐层换点，按当前特征重新匹配。
+固定全部层的 text/style attention 各减少 50%，保持 content/output 的 Q/K/V 和 RoPE 完整。仅调整 MLP 的 token 数量。content 和 output 各自匹配，共用同一层的减少比例。[LoRA 训练](#mlp-schedule-training)和推理在每个时间步使用同一张比例表，cycle 仍按原始层序逐层换点，按当前特征重新匹配。
 
 `--token-merge-mlp-schedule` 接受用空格分隔的逐层比例，范围为 `[0, 0.75]`。Klein 4B 依次传入 `double_0`–`double_4`、`single_0`–`single_19` 共 25 个数。填 0 让该层执行完整 MLP，后续层的 cycle 序号保持不变。此参数与 `--token-merge-ratio-mlp`、A/B/C/D 诊断和差分补偿互斥。旧的统一比例用法保持不变。
 
@@ -649,6 +650,114 @@ PY
 诊断读取推理实际使用的分组，不额外执行 DiT 或重新匹配。热图转到 CPU、绘制和保存均在 pipeline 计时结束后执行。正式测速建议关闭诊断。原始预测、三联图和评测清单保持原路径。诊断文件缺失时，同参数重跑会重新生成缺失文件对应的样本。
 
 ### LoRA 适配训练
+
+<a id="mlp-schedule-training"></a>
+
+#### ToMeSD + cycle + descending_linear 双卡训练
+
+在项目根目录用 Bash 运行。以下命令在 GPU 6、7 上用 StyleExpert-40k 训练一套新的 rank 128 LoRA。目标图像素上限为 1048576，content 和 style 各为 262144，保留宽高比。训练时用 `isolated` 保留条件分支的梯度，MLP 使用广播恢复。
+
+```bash
+set -euo pipefail
+
+model=/data1/jiangyikun/aigc/models/FLUX.2-klein-4B
+datasets=/data1/jiangyikun/aigc/StyleTransfer/datasets
+output=./models/style_transfer/FLUX.2-klein-4B_lora_StyleExpert40k_kvcache512_tomesd_cycle_descending_linear_attn50_r128
+
+# 依次为 double_0–4 和 single_0–19 的 MLP token 减少比例
+descending_linear=(
+  0.75  0.75  0.75  0.75  0.75
+  0.625 0.625 0.625 0.625 0.625
+  0.5   0.5   0.5   0.5   0.5
+  0.375 0.375 0.375 0.375 0.375
+  0.25  0.25  0.25  0.25  0.25
+)
+
+lora_targets=to_q,to_k,to_v,to_out.0,add_q_proj,add_k_proj,add_v_proj,to_add_out,linear_in,linear_out,to_qkv_mlp_proj
+for i in {0..19}; do
+  lora_targets+=",single_transformer_blocks.$i.attn.to_out"
+done
+
+DIFFSYNTH_SKIP_DOWNLOAD=true \
+CUDA_VISIBLE_DEVICES=6,7 \
+accelerate launch --multi_gpu --num_processes 2 --num_machines 1 examples/flux2/model_training/train.py \
+  --dataset_base_path "$datasets/StyleExpert-40k/" \
+  --dataset_metadata_path "$datasets/style_transfer/StyleExpert-40k/metadata.json" \
+  --data_file_keys "image,edit_image" \
+  --dataset_num_workers 16 \
+  --extra_inputs "edit_image" \
+  --max_pixels 1048576 \
+  --content-max-pixels 262144 \
+  --style-max-pixels 262144 \
+  --dataset_repeat 1 \
+  --model_id_with_origin_paths "$model:text_encoder/*.safetensors,$model:transformer/*.safetensors,$model:vae/diffusion_pytorch_model.safetensors" \
+  --tokenizer_path "$model:tokenizer/" \
+  --prompt_embedding_path "./models/style_transfer/fixed_prompt_bf16.safetensors" \
+  --learning_rate 1e-4 \
+  --num_epochs 2 \
+  --save_steps 10000 \
+  --remove_prefix_in_ckpt "pipe.dit." \
+  --kv-mode off --style-kv-mode isolated \
+  --token-merge-algorithm tomesd --token-merge-layers all \
+  --token-merge-mlp-destination cycle --token-merge-seed 0 \
+  --token-merge-mlp-schedule "${descending_linear[@]}" \
+  --token-merge-ratio-attn 0.50 \
+  --output_path "$output" \
+  --lora_base_model "dit" \
+  --lora_target_modules "$lora_targets" \
+  --lora_rank 128 \
+  --enable_tensorboard_log
+```
+
+逐层比例与 `--token-merge-ratio-mlp` 互斥。启动后可以检查 `$output/token_merge.json`，其中 `ratio_mlp` 是平均值 0.5，`ratio_mlp_by_layer` 按每 5 层一组依次为 75%、62.5%、50%、37.5%、25%。
+
+若要从已有 LoRA 权重开始，给训练命令加上 `--lora_checkpoint /path/to/step-XXXXX.safetensors`，确保 rank 和目标模块一致，并更换 `output` 目录。需要节省显存时可加 `--use_gradient_checkpointing`。
+
+<a id="mlp-schedule-inference"></a>
+
+#### ToMeSD + cycle + descending_linear 推理
+
+下面的 Bash 命令可在项目根目录独立运行。将 `refs` 改为存放 `content_00.png`–`content_03.png` 和 `style_00.png`–`style_03.png` 的验证图目录，按实际保存的 checkpoint 设置 `ckpt_step`。LoRA 文件只保存权重，推理时需再次传入训练使用的逐层比例和选点参数。
+
+```bash
+set -euo pipefail
+
+model=/data1/jiangyikun/aigc/models/FLUX.2-klein-4B
+lora_dir=./models/style_transfer/FLUX.2-klein-4B_lora_StyleExpert40k_kvcache512_tomesd_cycle_descending_linear_attn50_r128
+refs=/path/to/validation_references
+ckpt_step=10000
+alpha=0.5
+steps=4
+output="./datasets/outputs/tomesd_cycle_descending_linear_r128_step${ckpt_step}_a${alpha}_s${steps}_run01"
+
+descending_linear=(
+  0.75  0.75  0.75  0.75  0.75
+  0.625 0.625 0.625 0.625 0.625
+  0.5   0.5   0.5   0.5   0.5
+  0.375 0.375 0.375 0.375 0.375
+  0.25  0.25  0.25  0.25  0.25
+)
+
+DIFFSYNTH_SKIP_DOWNLOAD=true CUDA_VISIBLE_DEVICES=6 \
+python infer.py \
+  --model-path "$model" \
+  --lora-path "$lora_dir/step-${ckpt_step}.safetensors" --alpha "$alpha" \
+  --prompt-embedding-path ./models/style_transfer/fixed_prompt_bf16.safetensors \
+  --references-dir "$refs" --content-count 4 --style-count 4 \
+  --height 768 --width 768 \
+  --content-height 512 --content-width 512 --style-height 512 --style-width 512 \
+  --device cuda --dtype bfloat16 --steps "$steps" --cfg 1 --seed 0 \
+  --kv-mode off --style-kv-mode cached --warmup-runs 1 \
+  --token-merge-algorithm tomesd --token-merge-layers all \
+  --token-merge-mlp-destination cycle --token-merge-seed 0 \
+  --token-merge-mlp-schedule "${descending_linear[@]}" \
+  --token-merge-ratio-attn 0.50 --token-merge-mlp-unmerge broadcast \
+  --output-dir "$output"
+```
+
+默认用 4 步、CFG 1 生成 16 组结果。复测两步时改为 `steps=2`。`alpha` 控制推理时的 LoRA 加载强度。检查 `$output/out_*.png` 的原尺寸结果，缓存命中后的平均耗时见 `$output/timing.json` 中的 `style_kv_cache.mean_warm_pipeline_seconds`。若要分开统计 KV 建立和命中后的 DiT 耗时，在推理命令中加入 `--profile-components`，并换一个新的 `output` 目录。
+
+#### 统一比例续训
 
 先完成 training-free 选型，再用相同算法、选点策略、选点种子、比例和层选择续训。下面是可独立执行的 DaTMe 轮换选点示例，MLP 和 ToMeSD attention 均减少 50%。可改为 `ALGORITHM=tomesd` 或 `ALGORITHM=datme_coverage`。修改模型、数据、固定 prompt 缓存和 LoRA 路径，rank 和目标模块应与初始化 LoRA 一致。学习率为示例值。
 

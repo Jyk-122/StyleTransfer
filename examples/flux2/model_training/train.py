@@ -44,16 +44,18 @@ class Flux2ImageTrainingModule(DiffusionTrainingModule):
         token_prune_content_output_budget_weight=None, token_prune_text_style_budget_weight=None,
         token_merge_algorithm="tomesd", token_merge_ratio_mlp=0.0, token_merge_ratio_attn=0.0, token_merge_layers="all",
         kv_mode="off",
-        token_merge_mlp_destination="fixed", token_merge_seed=0,
+        token_merge_mlp_destination="fixed", token_merge_seed=0, token_merge_mlp_schedule=None,
     ):
         super().__init__()
         self.kv_mode = kv_mode
         pruning = layer_prune_scores is not None or target_params_b is not None
         token_pruning = any(r is not None for r in (token_prune_keep_ratio, token_prune_content_output_keep_ratio,
                                                     token_prune_text_style_keep_ratio))
-        merging = validate_token_merge_options(token_merge_algorithm, token_merge_ratio_mlp,
-                                               token_merge_ratio_attn, token_merge_layers,
-                                               token_merge_mlp_destination, token_merge_seed)
+        merge_options = dict(algorithm=token_merge_algorithm, ratio_mlp=token_merge_ratio_mlp,
+                             ratio_attn=token_merge_ratio_attn, layers=token_merge_layers,
+                             mlp_destination=token_merge_mlp_destination, seed=token_merge_seed,
+                             mlp_schedule=token_merge_mlp_schedule)
+        merging = validate_token_merge_options(**merge_options)
         if kv_mode not in ("off", "on"):
             raise ValueError("--kv-mode must be off or on")
         if kv_mode == "on":
@@ -167,9 +169,7 @@ class Flux2ImageTrainingModule(DiffusionTrainingModule):
                 temperature=token_prune_temperature, initial_keep_probability=token_prune_initial_keep_probability,
                 checkpoint=lora_checkpoint, trainable=True, **group_options)
         from patch_token_merge import attach_token_merge
-        self.token_merge = attach_token_merge(self.pipe, token_merge_algorithm, ratio_mlp=token_merge_ratio_mlp,
-                                              ratio_attn=token_merge_ratio_attn, layers=token_merge_layers,
-                                              mlp_destination=token_merge_mlp_destination, seed=token_merge_seed)
+        self.token_merge = attach_token_merge(self.pipe, **merge_options)
 
         # Other configs
         self.use_gradient_checkpointing = use_gradient_checkpointing
@@ -326,7 +326,8 @@ if __name__ == "__main__":
                                                args.token_prune_text_style_keep_ratio))
     merging = validate_token_merge_options(args.token_merge_algorithm, args.token_merge_ratio_mlp,
                                            args.token_merge_ratio_attn, args.token_merge_layers,
-                                           args.token_merge_mlp_destination, args.token_merge_seed)
+                                           args.token_merge_mlp_destination, args.token_merge_seed,
+                                           mlp_schedule=args.token_merge_mlp_schedule)
     if token_pruning or merging is not None:
         if args.remove_prefix_in_ckpt not in (None, "pipe.dit."):
             raise ValueError("Token pruning/merging checkpoints use --remove_prefix_in_ckpt pipe.dit. for direct LoRA loading")
@@ -363,6 +364,7 @@ if __name__ == "__main__":
         token_merge_layers=args.token_merge_layers,
         token_merge_mlp_destination=args.token_merge_mlp_destination,
         token_merge_seed=args.token_merge_seed,
+        token_merge_mlp_schedule=args.token_merge_mlp_schedule,
         trainable_models=args.trainable_models,
         lora_base_model=args.lora_base_model,
         lora_target_modules=args.lora_target_modules,

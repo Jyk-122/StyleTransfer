@@ -19,7 +19,7 @@
 
 用 `--token-merge-algorithm` 选择 `tomesd`（2×2 选点，4×4 内特征匹配）、`datme`（保护 content 高分位置，全局空间最近邻）或 `datme_coverage`（额外约束 2×2 覆盖）。各层统一 50% 时加 `--token-merge-ratio-mlp 0.5 --token-merge-ratio-attn 0.5 --kv-mode off`。推理搭配 `--style-kv-mode cached`，训练搭配 `--style-kv-mode isolated`。Attention 只合并 text/style。
 
-**逐层指定 MLP 合并比例**　[六组等预算推理脚本与耗时对照](README_PATCHES.md#mlp-schedule)。仅 `infer.py` 支持 `--token-merge-mlp-schedule`，依次传入 5 个双流层和 20 个单流层的减少比例。固定 ToMeSD + cycle 和 text/style attention 50%，比较统一 50% 与保护浅层、深层、首尾、中间、双流层的五种方案。
+**逐层指定 MLP 合并比例**　[六组等预算推理与耗时对照](README_PATCHES.md#mlp-schedule) · [StyleExpert-40k 双卡 LoRA 训练命令](README_PATCHES.md#mlp-schedule-training) · [加载新 LoRA 的推理命令](README_PATCHES.md#mlp-schedule-inference)。训练和推理使用 ToMeSD + cycle、MLP `descending_linear`、text/style attention 50% 和广播恢复。`--token-merge-mlp-schedule` 依次接收 5 个双流层和 20 个单流层的减少比例。
 
 **双代表局部线性插值**　[广播与插值对照脚本](README_PATCHES.md#mlp-unmerge)。仅推理使用 `--token-merge-mlp-unmerge broadcast|local_linear`，默认广播。脚本固定 ToMeSD + cycle、MLP `descending_linear` 和 text/style attention 50%，对比两种 MLP 输出恢复方式的画质与耗时。
 
