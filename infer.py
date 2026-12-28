@@ -17,7 +17,8 @@ from eval.common import fingerprint, local_model_identity, read_image, runtime_v
 from eval.generate import make_pipeline
 from image_sizes import add_reference_size_arguments, prepare_reference_images, reference_size_settings
 from patch_mlp_compensation import METHODS as COMPENSATIONS, attach_mlp_compensation, compensation_spec
-from token_merge_options import DATME_ALGORITHMS, MLP_DIAGNOSTICS, add_token_merge_arguments, validate_token_merge_options
+from token_merge_options import (DATME_ALGORITHMS, MLP_DIAGNOSTICS, add_token_merge_arguments,
+                                 resolve_token_merge_layers, validate_schedule_lengths, validate_token_merge_options)
 
 PROMPT = ("Transfer the visual style of image 2 to image 1 while preserving the content, "
           "structure, objects and layout of image 1.")
@@ -81,7 +82,8 @@ def _token_merge_kwargs(args):
                 ratio_attn=args.token_merge_ratio_attn, layers=args.token_merge_layers,
                 mlp_destination=args.token_merge_mlp_destination, seed=args.token_merge_seed,
                 mlp_diagnostic=args.token_merge_mlp_diagnostic, mlp_schedule=args.token_merge_mlp_schedule,
-                mlp_unmerge=args.token_merge_mlp_unmerge)
+                mlp_unmerge=args.token_merge_mlp_unmerge, attn_destination=args.token_merge_attn_destination,
+                attn_schedule=args.token_merge_attn_schedule, attn_seed=args.token_merge_attn_seed)
 
 
 def build_cases(args):
@@ -144,16 +146,15 @@ def save_outputs(output_dir, row, content, style, result, size):
 def main(argv=None):
     args = parser().parse_args(argv)
     merging = validate_token_merge_options(**_token_merge_kwargs(args))
-    if args.token_merge_mlp_schedule is not None:
+    if args.token_merge_mlp_schedule is not None or args.token_merge_attn_schedule is not None:
         # Check local model metadata even in --plan-only. The patch also checks the loaded DiT.
         config_path = args.model_path.expanduser() / "transformer" / "config.json"
         if config_path.is_file():
             config = json.loads(config_path.read_text(encoding="utf-8"))
             if "num_layers" in config and "num_single_layers" in config:
-                depth = config["num_layers"] + config["num_single_layers"]
-                if len(args.token_merge_mlp_schedule) != depth:
-                    raise ValueError(f"--token-merge-mlp-schedule requires {depth} values for this model, "
-                                     f"got {len(args.token_merge_mlp_schedule)}")
+                selected = resolve_token_merge_layers(args.token_merge_layers, config["num_layers"],
+                                                      config["num_single_layers"])
+                validate_schedule_lengths(args.token_merge_mlp_schedule, args.token_merge_attn_schedule, len(selected))
     if args.visualize_datme and (args.token_merge_algorithm not in DATME_ALGORITHMS or not args.token_merge_ratio_mlp):
         raise ValueError("--visualize-datme requires datme or datme_coverage and --token-merge-ratio-mlp > 0")
     if (args.layer_prune_scores is None) != (args.target_params_b is None):

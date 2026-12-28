@@ -194,10 +194,15 @@ class StyleKVCache:
                 bank = {}
                 # Joint [text, style] prefill is independent of content/noise.
                 # Both retain their original timestep modulation and stream weights.
+                prefill_kwargs = {**joint_kwargs, "style_kv_capture": bank}
+                merge = getattr(dit, "token_merge", None)
+                if getattr(merge, "attn_destination", None) == "cycle":
+                    # Reuse the scalar already read for the bank key without sharing dynamic routes.
+                    prefill_kwargs["token_merge_state"] = {"model_timestep": key[0][0]}
                 dit(hidden_states=edit_latents[:, -style_tokens:],
                     encoder_hidden_states=prompt_embeds, timestep=model_timestep,
                     img_ids=edit_image_ids[:, -style_tokens:], txt_ids=text_ids, guidance=guidance,
-                    joint_attention_kwargs={**joint_kwargs, "style_kv_capture": bank})
+                    joint_attention_kwargs=prefill_kwargs)
                 self.banks[key] = bank
                 self.misses += 1
             else:

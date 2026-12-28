@@ -82,6 +82,8 @@ class _DiTComputeTimer:
             stack.enter_context(_wrap_method(merge, "prepare_datme", partial(self.measure, "mlp", 0.0)))
         elif getattr(merge, "per_layer", False):
             stack.enter_context(_wrap_method(merge, "prepare_tomesd", partial(self.measure, "mlp", 0.0)))
+        if getattr(merge, "attn_destination", None) == "cycle":
+            stack.enter_context(_wrap_method(merge, "prepare_style_tomesd", partial(self.measure, "attention", 0.0)))
         for block in doubles:
             attn = block.attn
             wrap(attn, "attention")

@@ -21,6 +21,8 @@
 
 **逐层指定 MLP 合并比例**　[六组等预算推理与耗时对照](README_PATCHES.md#mlp-schedule) · [StyleExpert-40k 双卡 LoRA 训练命令](README_PATCHES.md#mlp-schedule-training) · [加载新 LoRA 的推理命令](README_PATCHES.md#mlp-schedule-inference)。训练和推理使用 ToMeSD + cycle、MLP `descending_linear`、text/style attention 50% 和广播恢复。`--token-merge-mlp-schedule` 依次接收 5 个双流层和 20 个单流层的减少比例。
 
+**Style attention 逐层合并**　[四组推理命令与缓存计时](README_PATCHES.md#style-attn-schedule)。固定已训练的 LoRA、MLP `cycle + descending_linear` 和 text `fixed + 50%`，只调整 style 的选点和逐层比例。C 组使用 `cycle + descending_linear`。新参数仅供 `infer.py` 使用。
+
 **双代表局部线性插值**　[广播与插值对照脚本](README_PATCHES.md#mlp-unmerge)。仅推理使用 `--token-merge-mlp-unmerge broadcast|local_linear`，默认广播。脚本固定 ToMeSD + cycle、MLP `descending_linear` 和 text/style attention 50%，对比两种 MLP 输出恢复方式的画质与耗时。
 
 **MLP 合并误差诊断**　[四组推理脚本、原尺寸拼图和误差统计](README_PATCHES.md#mlp-diagnostic)。仅 `infer.py` 支持 `--token-merge-mlp-diagnostic A|B|C|D`。固定 ToMeSD + cycle、MLP 和 attention 各 50%，比较 A 完整 MLP、B 常规合并、C 完整输出组内平均、D 补回组内差异。A 仍合并 text/style attention。

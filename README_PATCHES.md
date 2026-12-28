@@ -74,7 +74,7 @@ attention 仍用 ToMeSD 分别处理 text、style，保留完整的 content/outp
 | `--token-merge-ratio-attn` | `0.0` | text/style 在 Q/K/V 投影前各自的 token **减少**比例，0 关闭 |
 | `--token-merge-layers` | `all` | 两路共同的层选择，支持 `double`、`single` 或原始层号/范围 |
 
-仅推理支持 [双代表插值 `--token-merge-mlp-unmerge local_linear`](#mlp-unmerge)、[误差诊断 `--token-merge-mlp-diagnostic`](#mlp-diagnostic) 和 [DaTMe 可视化 `--visualize-datme`](#datme-visualization)，默认均关闭。
+仅推理支持 [style attention 逐层选点和比例](#style-attn-schedule)、[双代表插值 `--token-merge-mlp-unmerge local_linear`](#mlp-unmerge)、[误差诊断 `--token-merge-mlp-diagnostic`](#mlp-diagnostic) 和 [DaTMe 可视化 `--visualize-datme`](#datme-visualization)，默认均关闭。
 
 两个比例都为 0 时不 attach merging 补丁，直接运行原模型路径。只设置一个非零比例时另一分支不合并。旧参数 `--token-merge-ratio` 已替换为 `--token-merge-ratio-mlp`；复现旧实验时设置 `--token-merge-ratio-attn 0`。
 
@@ -310,6 +310,92 @@ done
 - **画质**　对照 `latency/uniform/out_1_0.png` 和其他目录下同名的原尺寸图片，重点检查轮廓、五官、衣物细线和人物数量。统一 50% 组等价于旧版 ToMeSD + cycle 的 B 组。
 - **预算**　六组均值都是 50%。按上述分辨率，每个去噪步跨 25 层累计处理 output 28,800 和 content 12,800，共 **41,600** 个 MLP token，不含条件预填充。`token_merge.json` 的 `ratio_mlp_by_layer` 记录各层设置，`ratio_mlp` 为算术平均值。`timing.json` 的 `token_merge.samples[].last_forward_mlp_tokens` 记录最后一步每层每路的实际数量。
 - **速度**　相同 token 总数也可能有不同耗时。先看 `latency` 轮的 `style_kv_cache.mean_warm_pipeline_seconds`。启用两轮时可直接在同一 Bash 会话中运行[缓存计时汇总命令](#merge-timing)，以第一行 `uniform` 为基准，分别比较 KV 建立、命中 DiT、冷缓存和命中 pipeline 耗时。
+
+<a id="style-attn-schedule"></a>
+
+### Style attention 的四组 ToMeSD 推理实验
+
+使用[已训练的 LoRA](#mlp-schedule-training)。四组的 content/output MLP 都使用 ToMeSD、`cycle`、`descending_linear` 和广播恢复。Attention 保留全部 content/output，text 每 4 个位置固定选第一个锚点，每层减少 50%。只改变 style 的选点和减少比例。
+
+| 实验目录 | Style 选点 | double 0–4 | single 0–4 | single 5–9 | single 10–14 | single 15–19 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| A_fixed_50（训练时配置） | fixed | 50% | 50% | 50% | 50% | 50% |
+| B_cycle_50 | cycle | 50% | 50% | 50% | 50% | 50% |
+| **C_cycle_descending_linear** | **cycle** | **75%** | **62.5%** | **50%** | **37.5%** | **25%** |
+| D_cycle_ascending_linear | cycle | 25% | 37.5% | 50% | 62.5% | 75% |
+
+以下三个参数仅在 `infer.py` 中提供。启用 style 轮换或逐层比例时，保留 `--token-merge-ratio-attn 0.50` 控制 text。
+
+| 参数 | 默认值 | 作用 |
+| --- | --- | --- |
+| `--token-merge-attn-destination` | `fixed` | `fixed` 在每个 2×2 单元取左上角。`cycle` 在单元内打乱有效位置并逐层轮换，完整单元每 4 层轮完一遍 |
+| `--token-merge-attn-schedule` | 未设置 | 只覆盖 style 的减少比例。按选中层执行顺序传入 `[0, 0.75]` 内的数，Klein 4B 全层共 25 个。0 保留该层全部 style token。省略时 style 沿用 `--token-merge-ratio-attn` |
+| `--token-merge-attn-seed` | `0` | style 轮换使用独立随机数生成器，按模型时间步生成候选序列。MLP 选点和生图噪声仍分别由 `--token-merge-seed` 和 `--seed` 控制 |
+
+在项目根目录用 Bash 运行。将 `MERGE_REFS` 改为验证图目录，包含 `content_00.png`–`content_03.png` 和 `style_00.png`–`style_03.png`。按实际 checkpoint 设置 `CKPT_STEP`。默认运行 4 步、CFG 1，复测两步时改为 `MERGE_STEPS=2`。只跑 C 组时仅保留 `merge_cases` 中的 C 行。
+
+```bash
+set -euo pipefail
+export DIFFSYNTH_SKIP_DOWNLOAD=true
+export CUDA_VISIBLE_DEVICES=6
+MERGE_MODEL=/data1/jiangyikun/aigc/models/FLUX.2-klein-4B
+LORA_DIR=./models/style_transfer/FLUX.2-klein-4B_lora_StyleExpert40k_kvcache512_tomesd_cycle_descending_linear_attn50_r128
+MERGE_REFS=/path/to/validation_references
+CKPT_STEP=10000
+ALPHA=0.5
+MERGE_STEPS=4
+MERGE_RUN_ROOT="./datasets/outputs/style_attn_step${CKPT_STEP}_a${ALPHA}_s${MERGE_STEPS}_run01"
+phases=(latency)  # 另测 KV 建立和命中 DiT 时改为 (latency profile)
+
+descending_linear=(
+  0.75  0.75  0.75  0.75  0.75
+  0.625 0.625 0.625 0.625 0.625
+  0.5   0.5   0.5   0.5   0.5
+  0.375 0.375 0.375 0.375 0.375
+  0.25  0.25  0.25  0.25  0.25
+)
+merge_common=(
+  --model-path "$MERGE_MODEL" --lora-path "$LORA_DIR/step-${CKPT_STEP}.safetensors" --alpha "$ALPHA"
+  --prompt-embedding-path ./models/style_transfer/fixed_prompt_bf16.safetensors
+  --references-dir "$MERGE_REFS" --content-count 4 --style-count 4
+  --height 768 --width 768
+  --content-height 512 --content-width 512 --style-height 512 --style-width 512
+  --device cuda --dtype bfloat16 --steps "$MERGE_STEPS" --cfg 1 --seed 0
+  --kv-mode off --style-kv-mode cached --warmup-runs 1
+  --token-merge-algorithm tomesd --token-merge-layers all
+  --token-merge-mlp-destination cycle --token-merge-seed 0
+  --token-merge-mlp-schedule "${descending_linear[@]}" --token-merge-mlp-unmerge broadcast
+  --token-merge-ratio-attn 0.50 --token-merge-attn-seed 0
+)
+# 每行依次为目录名、style 选点、可选的五段 style 减少比例。每段覆盖五层。
+merge_cases=(
+  "A_fixed_50                 fixed"
+  "B_cycle_50                 cycle"
+  "C_cycle_descending_linear  cycle  0.75 0.625 0.5 0.375 0.25"
+  "D_cycle_ascending_linear   cycle  0.25 0.375 0.5 0.625 0.75"
+)
+for phase in "${phases[@]}"; do
+  phase_args=("${merge_common[@]}")
+  if [[ "$phase" == profile ]]; then
+    phase_args+=(--profile-components)
+  fi
+  for spec in "${merge_cases[@]}"; do
+    read -r name dest r0 r1 r2 r3 r4 <<< "$spec"
+    attn_args=(--token-merge-attn-destination "$dest")
+    if [[ -n "$r0" ]]; then
+      attn_args+=(--token-merge-attn-schedule)
+      for r in "$r0" "$r1" "$r2" "$r3" "$r4"; do
+        attn_args+=("$r" "$r" "$r" "$r" "$r")
+      done
+    fi
+    python infer.py "${phase_args[@]}" "${attn_args[@]}" --output-dir "$MERGE_RUN_ROOT/$phase/$name"
+  done
+done
+```
+
+- **画质**　对比 `latency/<实验目录>/out_*.png` 的同名原图。A 与 B 比较选点，B 与 C、D 比较合并比例的分配。A 沿用训练时的 attention，B–D 共用同一个 LoRA，无需重新训练。
+- **预算**　512² style 有 1024 个 token，固定 prompt 有 512 个。各组每层保留 256 个 text。C 组每五层的 style 保留数依次为 256、384、512、640、768，D 组顺序相反。四组每步跨 25 层的条件 K/V 长度之和均为 19,200。B–D 的 `token_merge.json` 中 `ratio_attn_by_layer` 记录 style 配置，`timing.json` 中 `token_merge.samples[].cached_condition_attn_tokens` 记录最近一次预填充各层的实际数量。
+- **耗时**　每个时间步建立缓存时为 style 选点，按本层特征匹配，并沿用代表位置的原始 RoPE。命中时直接使用对应层的 K/V。看 `latency` 轮的 `style_kv_cache.mean_warm_pipeline_seconds`。启用两轮时可在同一 Bash 会话中运行[缓存计时汇总命令](#merge-timing)，以 A 组为基准分开统计 KV 建立与命中后的耗时。复测时换新的 `MERGE_RUN_ROOT`。
 
 <a id="mlp-unmerge"></a>
 
@@ -715,9 +801,9 @@ accelerate launch --multi_gpu --num_processes 2 --num_machines 1 examples/flux2/
 
 <a id="mlp-schedule-inference"></a>
 
-#### ToMeSD + cycle + descending_linear 推理
+#### ToMeSD + cycle + descending_linear 推理（style 固定 50%）
 
-下面的 Bash 命令可在项目根目录独立运行。将 `refs` 改为存放 `content_00.png`–`content_03.png` 和 `style_00.png`–`style_03.png` 的验证图目录，按实际保存的 checkpoint 设置 `ckpt_step`。LoRA 文件只保存权重，推理时需再次传入训练使用的逐层比例和选点参数。
+下面的 Bash 命令可在项目根目录独立运行。将 `refs` 改为存放 `content_00.png`–`content_03.png` 和 `style_00.png`–`style_03.png` 的验证图目录，按实际保存的 checkpoint 设置 `ckpt_step`。LoRA 文件只保存权重，推理时需再次传入训练使用的逐层比例和选点参数。下面对应[四组 style attention 实验](#style-attn-schedule)中的 A 组。单独跑 C 组时，在命令中保留 `--token-merge-ratio-attn 0.50`，追加 `--token-merge-attn-destination cycle --token-merge-attn-schedule "${descending_linear[@]}"` 并更换输出目录。
 
 ```bash
 set -euo pipefail
@@ -791,7 +877,7 @@ bash train.sh --kv-mode off --style-kv-mode isolated \
 
 ### 匹配、RoPE 与接入位置
 
-**Style 局部匹配**：每个 2×2 单元固定左上 token 为 destination；每个 source 只在其 4×4 tile 的 destinations 中选择余弦相似度最高者。style 内取最相似的 `floor(r*N_style)` 个 source 合并，其余 source 独立保留。组内等权平均，计算后按分组广播恢复。固定锚点和局部约束是工程适配，与作者默认随机锚点及全局匹配不同。[ToMeSD 官方实现](https://github.com/dbolya/tomesd/blob/main/tomesd/merge.py)
+**Style 局部匹配**　每个 2×2 单元默认用左上 token 为 destination，推理可改用[逐层轮换](#style-attn-schedule)。每个 source 在所在 4×4 窗口内选择余弦相似度最高的 destination。style 内取最相似的 `floor(r*N_style)` 个 source 合并，其余 source 独立保留。组内等权平均，计算后按分组广播恢复。选点和局部约束是本项目对 [ToMeSD 官方实现](https://github.com/dbolya/tomesd/blob/main/tomesd/merge.py) 的适配。
 
 **Text 局部匹配**：按原始序列顺序每 16 个 token 分一个一维窗口，每 4 个位置选一个固定锚点，source 只匹配该窗口内的 text 锚点。全 text 范围选择最相似的 `floor(r*N_text)` 个 source 合并，边界窗口按实际锚点容量处理。沿用相同的余弦匹配、AVG 和广播恢复，不将 text 伪装成二维图像，也不与 style 匹配。两种路由都不分配全局 N×N 匹配矩阵。
 
@@ -812,7 +898,7 @@ cached 模式在每层条件 prefill 中执行 text/style merging，保存压缩
 - `infer_config.json`、`manifest.jsonl` 记录算法、两个比例及层选择；实现文件哈希参与实验身份。
 - `token_merge.json` 记录实际层号、分支角色、匹配方式、RoPE 与条件 KV 压缩策略。`fixed` 沿用原配置格式。逐层选点记录 `mlp_destination`、`destination_seed` 和 `pattern_reuse=false`。逐层比例下，广播使用 `version=8`，双代表插值使用 `version=9` 并在 `local_linear` 中记录第二代表的选择规则、距离阈值和系数上限。两版 DaTMe 都使用 `datme_ranking=global_per_role`、`datme_matching=global_spatial_nearest` 和 `window_size=null`。空间覆盖版额外记录 `datme_destination_cell_size=2`。同时开启 attention 时，`attn_window_size=4` 仅用于 style 的 ToMeSD。不同算法的实验和续训目录请单独保留。两个比例都为零时没有 merging 报告。
 - `infer_state.json`、`timing.json` 用 `last_forward_attn_tokens` / `last_forward_mlp_tokens` 记录最后一次动态 DiT forward 的原始/实际数量；缓存命中时 attention 中的 output/content 数量应完全相同。`cached_condition_attn_tokens` 保留最近一次 prefill 的 text/style 原始/合并后数量，避免热缓存报告丢失条件压缩信息。KV 报告的 `bytes` 按实际短缓存张量统计。
-- profiler 将独立 attention 的匹配、merge/unmerge、RoPE 和核心计算计入 `attention_core_and_layout`，Q/K/V 与输出投影计入 `attention_projections`。独立 MLP 的匹配、merge/unmerge 和投影计入 `mlp_unfused`。
+- profiler 将 style 轮换选点的准备、独立 attention 的匹配、merge/unmerge、RoPE 和核心计算计入 `attention_core_and_layout`，Q/K/V 与输出投影计入 `attention_projections`。独立 MLP 的匹配、merge/unmerge 和投影计入 `mlp_unfused`。
 - MLP=0 的热缓存路径保留单流融合投影，耗时计入原 fused 分类；条件 prefill 的拆分投影按对应分支计时。矩阵 FLOPs 分摊的分支估算不等于独立实测延迟。
 
 DaTMe 的空间分数计算和每次 MLP 选点准备耗时计入 `mlp_unfused`。逐层模式在每个去噪步开始时批量准备本步选点，ToMeSD 仍在各层计算特征相似度。单流融合投影会拆开。content/output 的 Q/K/V、VAE、归一化和残差保持完整。真实 4B GPU 加速和画质应使用上面的固定配置实测。

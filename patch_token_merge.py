@@ -9,6 +9,8 @@ saliency. Optionally spread destinations across 2x2 cells. ToMeSD and DaTMe
 can reselect MLP destinations per block and timestep.
 Attention merging uses ToMeSD and each representative's original RoPE position.
 Attention merges text/style separately; output/content attention stays full length.
+Inference can rotate style anchors and override the style budget per layer;
+text keeps its own one-dimensional fixed anchors and uniform budget.
 Optional MLP merging still targets output/content. A fitted correction can be
 attached separately without changing the DiT parameters.
 Scheduled ToMeSD inference can recover MLP updates by local two-representative interpolation.
@@ -17,7 +19,7 @@ References and deliberate adaptations are documented in README_PATCHES.md.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from math import gcd
 from types import MethodType
 
@@ -27,7 +29,8 @@ import torch.nn.functional as F
 from diffsynth.core.attention import attention_forward
 from diffsynth.models.flux2_dit import apply_rotary_emb
 from patch_style_kv_cache import _attention as isolated_attention
-from token_merge_options import DATME_ALGORITHMS, validate_token_merge_options, resolve_token_merge_layers
+from token_merge_options import (DATME_ALGORITHMS, resolve_token_merge_layers,
+                                 validate_schedule_lengths, validate_token_merge_options)
 
 
 MLERP_EPS = 1e-6
@@ -56,6 +59,8 @@ class MergeLayout:
     mlp_plans: tuple = ()
     # ToMeSD source/destination candidates indexed by role, then by tile shape.
     mlp_tiles: tuple = ()
+    # Only the style grid, present on condition prefill or isolated forwards.
+    style_tiles: tuple = ()
 
 
 def _read_layout(img_ids, text_tokens):
@@ -630,9 +635,9 @@ class TokenMerge:
         self.options, self.selected_layers = config, selected_layers
         self.mlp_schedule = config.get("mlp_schedule")
         self.mlp_unmerge = config.get("mlp_unmerge", "broadcast")
-        if self.mlp_schedule is not None and len(self.mlp_schedule) != len(selected_layers):
-            raise ValueError(f"--token-merge-mlp-schedule requires {len(selected_layers)} values "
-                             f"(double then single), got {len(self.mlp_schedule)}")
+        self.attn_destination = config.get("attn_destination", "fixed")
+        self.attn_schedule = config.get("attn_schedule")
+        validate_schedule_lengths(self.mlp_schedule, self.attn_schedule, len(selected_layers))
         self.geometry = {}
         self.text_geometry = {}
         self.last_counts = {}
@@ -686,6 +691,10 @@ class TokenMerge:
         if self.mlp_unmerge == "local_linear":
             config.update(version=9, local_linear=dict(selection="max_projected_energy",
                                                       distance_epsilon=LOCAL_LINEAR_EPS, group_max_abs_alpha=1.0))
+        if "attn_destination" in self.options:
+            ratios = self.attn_schedule or [self.options["ratio_attn"]] * len(self.selected_layers)
+            config.update(version=10, ratio_attn_by_layer=dict(zip(self.selected_layers, ratios)),
+                          attn_anchor="cycle_per_2x2" if self.attn_destination == "cycle" else "top_left_per_2x2")
         return config
 
     def stats(self):
@@ -721,7 +730,15 @@ class TokenMerge:
             branches.append(f'{self.mlp_algorithm} targets {self.options["ratio_mlp"]:.2%} removal for output/content MLP')
             if self.per_layer:
                 branches[-1] += f' ({self.destination} destinations per layer and timestep, seed {self.options["destination_seed"]})'
-        if self.options["ratio_attn"]:
+        if "attn_destination" in self.options:
+            policy = self.attn_destination
+            if policy == "cycle":
+                policy += f' seed {self.options["attn_seed"]}'
+            ratios = (", ".join(f"{r:.2%}" for r in self.attn_schedule) if self.attn_schedule is not None
+                      else f'{self.options["ratio_attn"]:.2%}')
+            branches.append(f'tomesd text attention (fixed) {self.options["ratio_attn"]:.2%}, '
+                            f'style attention ({policy}) {ratios}')
+        elif self.options["ratio_attn"]:
             branches.append(f'tomesd targets {self.options["ratio_attn"]:.2%} removal for text/style attention')
         if self.mlp_compensation is not None:
             branches.append(f'{self.mlp_compensation.spec["method"]} MLP compensation on both output and content')
@@ -742,23 +759,36 @@ class TokenMerge:
             self.geometry[key] = _tile_geometry(grid.height, grid.width, ratio, device)
         return self.geometry[key]
 
-    def destination_generator(self, device, timestep):
+    def destination_generator(self, device, timestep, *, style=False):
         # Key by model time, not call count: SFT, cold/warm inference and
         # checkpoint replay must agree. This generator never touches noise RNG.
         time_key = round(float(timestep) * 1_000_000)
-        seed = (self.options["destination_seed"] * 1_000_003 + time_key) % (1 << 63)
+        base = self.options["attn_seed" if style else "destination_seed"]
+        seed = (base * 1_000_003 + time_key) % (1 << 63)
+        if style:
+            # Separate streams even when style/content shapes and user seeds coincide.
+            seed ^= 0x5354594C  # "STYL"
         return torch.Generator(device=device).manual_seed(seed)
+
+    def _tomesd_tiles(self, grid, device, policy, generator):
+        # ToMeSD candidate geometry is independent of each layer's top-k budget.
+        groups, _, _ = self._geometry(grid, 0.0, device)
+        eligible = torch.ones((1, grid.height, grid.width), device=device, dtype=torch.bool)
+        dst = _cell_destinations(eligible, len(self.selected_layers), policy, generator)
+        return _layer_tiles(groups, dst[:, 0])
 
     @torch.no_grad()
     def prepare_tomesd(self, layout, device, generator):
         """Prepare only the geometry. Cosine matching still sees each MLP's current features."""
-        tiles = []
-        for grid in layout.grids[:2]:
-            groups, _, _ = self._geometry(grid, self.options["ratio_mlp"], device)
-            eligible = torch.ones((1, grid.height, grid.width), device=device, dtype=torch.bool)
-            dst = _cell_destinations(eligible, len(self.selected_layers), self.destination, generator)
-            tiles.append(_layer_tiles(groups, dst[:, 0]))
-        return MergeLayout(layout.text_tokens, layout.grids, mlp_tiles=tuple(tiles))
+        tiles = tuple(self._tomesd_tiles(grid, device, self.destination, generator) for grid in layout.grids[:2])
+        return replace(layout, mlp_tiles=tiles)
+
+    @torch.no_grad()
+    def prepare_style_tomesd(self, layout, device, timestep):
+        """Build all style candidates once for this timestep, independent of the dynamic image grids."""
+        generator = self.destination_generator(device, timestep, style=True)
+        tiles = self._tomesd_tiles(layout.grids[-1], device, self.attn_destination, generator)
+        return replace(layout, style_tiles=tiles)
 
     @torch.no_grad()
     def prepare_datme(self, layout, latents, state, generator=None):
@@ -857,13 +887,22 @@ class TokenMerge:
         for i, grid in enumerate(layout.grids):
             segment = x[:, offset + grid.start:offset + grid.start + grid.count]
             merge_role = grid.role == "style" if branch == "attn" else grid.role in ("output", "content")
+            if branch == "attn" and merge_role and self.attn_schedule is not None:
+                # Only style uses this budget. Text still uses the uniform ratio, even at a zero style ratio.
+                ratio = self.attn_schedule[self.layer_index[layer]]
             if full_reference or not merge_role or int(ratio * grid.count) == 0:
                 plan = IdentityPlan(grid.count)
             else:
                 hard_groups, capacity, matrix_groups = self._geometry(grid, ratio, x.device)
-                if branch == "mlp" and layout.mlp_tiles:
+                if branch == "attn":
+                    tiles = layout.style_tiles
+                    if self.attn_destination == "cycle" and not tiles:
+                        raise ValueError("Missing style attention candidates for this timestep")
+                else:
+                    tiles = layout.mlp_tiles[i] if layout.mlp_tiles else ()
+                if tiles:
                     index = self.layer_index[layer]
-                    hard_groups = [(src[index], dst[index]) for src, dst in layout.mlp_tiles[i]]
+                    hard_groups = [(src[index], dst[index]) for src, dst in tiles]
                 remove = min(int(ratio * grid.count), capacity)
                 if branch == "attn" or self.options["algorithm"] in ("tomesd", "tomesd_mlerp"):
                     plan = (tomesd_plan(segment, hard_groups, remove,
@@ -954,12 +993,12 @@ def _dit_forward(self, hidden_states, encoder_hidden_states=None, timestep=None,
     if controller.options["ratio_attn"] or not capture:
         if controller.options["ratio_attn"] and hidden_states.shape[0] != 1:
             raise ValueError("Attention token merging currently supports batch size 1, as does text_style_kvcache")
+        step_time = state.get("model_timestep", timestep)
         if controller.per_layer and not capture:
             if "input_layout" not in state:
                 state["input_layout"] = _read_layout(img_ids, encoder_hidden_states.shape[1])
                 controller.mlp_errors.clear()
             layout = state["input_layout"]
-            step_time = state.get("model_timestep", timestep)
             generator = controller.destination_generator(hidden_states.device, step_time)
             if controller.uses_datme:
                 layout = controller.prepare_datme(layout, hidden_states, state, generator)
@@ -976,6 +1015,8 @@ def _dit_forward(self, hidden_states, encoder_hidden_states=None, timestep=None,
             layout = state["layout"]
         else:
             layout = _read_layout(img_ids, encoder_hidden_states.shape[1])
+        if controller.attn_destination == "cycle" and layout.grids[-1].role == "style":
+            layout = controller.prepare_style_tomesd(layout, hidden_states.device, step_time)
         kwargs["token_merge_layout"] = layout
     result = self._token_merge_original_forward(
         hidden_states, encoder_hidden_states=encoder_hidden_states, timestep=timestep,
@@ -1117,12 +1158,13 @@ def _single_forward(self, hidden_states, attention_mask=None, image_rotary_emb=N
 
 def attach_token_merge(model, algorithm="tomesd", ratio_mlp=0.0, ratio_attn=0.0, layers="all",
                        *, mlp_destination="fixed", seed=0, mlp_diagnostic=None, mlp_schedule=None,
-                       mlp_unmerge="broadcast"):
+                       mlp_unmerge="broadcast", attn_destination="fixed", attn_schedule=None, attn_seed=0):
     """Attach after KV isolation and LoRA loading, before optimizer/profiling.
 
     model can be a pipeline or its DiT. Default covers all double/single blocks.
     Two zero ratios attach nothing. Each zero ratio disables its own branch.
     Attention targets text/style; optional MLP merging targets output/content.
+    attn_destination and attn_schedule override style only. Text keeps fixed anchors and ratio_attn.
     Training and inference share one MLP schedule in double then single block order at all timesteps.
     Inference can set mlp_unmerge="local_linear" for signed local interpolation after MLP.
     Inference-only A/B/C/D diagnostics require ToMeSD + cycle and both ratios 0.5.
@@ -1130,7 +1172,8 @@ def attach_token_merge(model, algorithm="tomesd", ratio_mlp=0.0, ratio_attn=0.0,
     """
     config = validate_token_merge_options(algorithm, ratio_mlp, ratio_attn, layers, mlp_destination, seed,
                                           mlp_diagnostic=mlp_diagnostic, mlp_schedule=mlp_schedule,
-                                          mlp_unmerge=mlp_unmerge)
+                                          mlp_unmerge=mlp_unmerge, attn_destination=attn_destination,
+                                          attn_schedule=attn_schedule, attn_seed=attn_seed)
     if config is None:
         return None
     dit = getattr(model, "dit", model)
