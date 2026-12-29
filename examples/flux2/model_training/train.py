@@ -45,6 +45,7 @@ class Flux2ImageTrainingModule(DiffusionTrainingModule):
         token_merge_algorithm="tomesd", token_merge_ratio_mlp=0.0, token_merge_ratio_attn=0.0, token_merge_layers="all",
         kv_mode="off",
         token_merge_mlp_destination="fixed", token_merge_seed=0, token_merge_mlp_schedule=None,
+        structured_prune_mask=None,
     ):
         super().__init__()
         self.kv_mode = kv_mode
@@ -56,22 +57,24 @@ class Flux2ImageTrainingModule(DiffusionTrainingModule):
                              mlp_destination=token_merge_mlp_destination, seed=token_merge_seed,
                              mlp_schedule=token_merge_mlp_schedule)
         merging = validate_token_merge_options(**merge_options)
+        structured = structured_prune_mask is not None
         if kv_mode not in ("off", "on"):
             raise ValueError("--kv-mode must be off or on")
         if kv_mode == "on":
-            if style_kv_mode not in (None, "off") or pruning or token_pruning or merging is not None:
+            if style_kv_mode not in (None, "off") or pruning or token_pruning or structured or merging is not None:
                 raise ValueError("Run --kv-mode on separately from --style-kv-mode, pruning and token merging")
             if task != "sft" or "edit_image" not in (extra_inputs or "").split(","):
                 raise ValueError("--kv-mode on requires raw-image sft with --extra_inputs edit_image [content, style]")
-        if merging is not None:
+        if merging is not None or structured:
+            feature = "Structured pruning" if structured else "Token merging"
             if pruning or token_pruning:
-                raise ValueError("Run token merging separately from token/layer pruning")
+                raise ValueError(f"Run {feature.lower()} separately from token/layer pruning")
             if style_kv_mode == "off" or task != "sft":
-                raise ValueError("Token merging requires text_style_kvcache isolated mode with raw-image sft")
+                raise ValueError(f"{feature} requires text_style_kvcache isolated mode with raw-image sft")
             if lora_base_model != "dit" or trainable_models:
-                raise ValueError("Token merging adaptation trains one DiT LoRA with a frozen backbone")
+                raise ValueError(f"{feature} adaptation trains one DiT LoRA with a frozen backbone")
             if preset_lora_path is not None or resume_from_checkpoint is not None or enable_lora_hot_loading:
-                raise ValueError("Token merging uses one LoRA initialized by --lora_checkpoint; "
+                raise ValueError(f"{feature} uses one LoRA initialized by --lora_checkpoint; "
                                  "do not combine preset LoRA, resume_from_checkpoint or LoRA hot loading")
         group_options = dict(content_output_keep_ratio=token_prune_content_output_keep_ratio,
                              text_style_keep_ratio=token_prune_text_style_keep_ratio,
@@ -106,7 +109,7 @@ class Flux2ImageTrainingModule(DiffusionTrainingModule):
                 raise ValueError("Layer-pruned training uses one trainable LoRA initialized by --lora_checkpoint; "
                                  "do not combine it with preset_lora_path, resume_from_checkpoint or LoRA hot loading")
         if style_kv_mode is None:
-            style_kv_mode = "isolated" if pruning or token_pruning or merging is not None else "off"
+            style_kv_mode = "isolated" if pruning or token_pruning or structured or merging is not None else "off"
         if style_kv_mode not in ("off", "isolated") or (style_kv_mode != "off" and task != "sft"):
             raise ValueError("Style KV training supports --style-kv-mode isolated with raw-image sft only")
         if style_kv_mode != "off" and "edit_image" not in (extra_inputs or "").split(","):
@@ -115,6 +118,9 @@ class Flux2ImageTrainingModule(DiffusionTrainingModule):
             raise ValueError("Reference sizes must be set with raw images (sft or :data_process); "
                              "regenerate preprocessed data before :train")
         self.reference_sizes = reference_sizes
+        if structured:
+            from patch_structured_prune import attach_structured_prune, read_structured_mask
+            mask = read_structured_mask(structured_prune_mask)
         # Load models
         model_configs = self.parse_model_configs(model_paths, model_id_with_origin_paths, fp8_models=fp8_models, offload_models=offload_models, quant_options=quant_options, device=device)
         self.fixed_prompt_text = None
@@ -160,6 +166,7 @@ class Flux2ImageTrainingModule(DiffusionTrainingModule):
         elif style_kv_mode != "off":
             from patch_style_kv_cache import attach_style_kv_cache
             attach_style_kv_cache(self.pipe, style_kv_mode)
+        self.structured_prune = attach_structured_prune(self.pipe, mask) if structured else None
         self.token_prune = None
         self.token_prune_metrics = {}
         if token_pruning:
@@ -185,6 +192,23 @@ class Flux2ImageTrainingModule(DiffusionTrainingModule):
             "direct_distill": lambda pipe, inputs_shared, inputs_posi, inputs_nega: DirectDistillLoss(pipe, **inputs_shared, **inputs_posi),
             "direct_distill:train": lambda pipe, inputs_shared, inputs_posi, inputs_nega: DirectDistillLoss(pipe, **inputs_shared, **inputs_posi),
         }
+
+    def export_trainable_state_dict(self, state_dict, remove_prefix=None):
+        state = super().export_trainable_state_dict(state_dict, remove_prefix=remove_prefix)
+        if self.structured_prune is not None:
+            state = self.structured_prune.export_lora(state)
+        return state
+
+    def save_structured_prune_report(self, output_path):
+        if self.structured_prune is None:
+            return
+        from eval.common import write_json
+        path = Path(output_path) / "structured_prune.json"
+        report = {**self.structured_prune.stats(), "style_kv_mode": "isolated"}
+        if path.exists() and json.loads(path.read_text(encoding="utf-8")).get("mask_sha256") != report["mask_sha256"]:
+            raise ValueError(f"Existing {path} uses a different structured mask; use a separate --output_path")
+        write_json(path, report)
+        print(self.structured_prune.describe(), flush=True)
 
     def save_layer_prune_report(self, output_path):
         """Call on the main process before training, alongside training_args.json."""
@@ -271,6 +295,8 @@ def flux2_parser():
     parser.add_argument("--kv-mode", "--kv_mode", choices=("off", "on"), default="off",
                         help="Train fixed-timestep text/style/content conditioning with gradients (CFG 1).")
     add_token_merge_arguments(parser)
+    parser.add_argument("--structured-prune-mask", "--structured_prune_mask", type=str,
+                        help="Head/channel mask from prune.structured_prune. Train one compact DiT LoRA.")
     parser.add_argument("--layer-prune-scores", "--layer_prune_scores", type=str, default=None,
                         help="Amber/TinyFusion importance .safetensors; skip low-scored blocks without changing layer IDs.")
     parser.add_argument("--target-params-b", "--target_params_b", type=float, default=None,
@@ -328,9 +354,9 @@ if __name__ == "__main__":
                                            args.token_merge_ratio_attn, args.token_merge_layers,
                                            args.token_merge_mlp_destination, args.token_merge_seed,
                                            mlp_schedule=args.token_merge_mlp_schedule)
-    if token_pruning or merging is not None:
+    if token_pruning or merging is not None or args.structured_prune_mask is not None:
         if args.remove_prefix_in_ckpt not in (None, "pipe.dit."):
-            raise ValueError("Token pruning/merging checkpoints use --remove_prefix_in_ckpt pipe.dit. for direct LoRA loading")
+            raise ValueError("Pruning/merging checkpoints use --remove_prefix_in_ckpt pipe.dit. for direct LoRA loading")
         args.remove_prefix_in_ckpt = "pipe.dit."
     dataset = build_dataset(args)
 
@@ -349,6 +375,7 @@ if __name__ == "__main__":
         style_kv_mode=args.style_kv_mode,
         kv_mode=args.kv_mode,
         layer_prune_scores=args.layer_prune_scores,
+        structured_prune_mask=args.structured_prune_mask,
         target_params_b=args.target_params_b,
         token_prune_keep_ratio=args.token_prune_keep_ratio,
         token_prune_budget_weight=args.token_prune_budget_weight,
@@ -387,6 +414,7 @@ if __name__ == "__main__":
     )
     if accelerator.is_main_process:
         model.save_layer_prune_report(args.output_path)
+        model.save_structured_prune_report(args.output_path)
         model.save_token_merge_report(args.output_path)
         if model.token_merge is not None:
             print(model.token_merge.describe(), "Checkpoints retain the standard LoRA keys.", flush=True)

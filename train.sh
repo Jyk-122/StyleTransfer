@@ -1,6 +1,9 @@
 # Independent sizes, for example:
 # bash train.sh --height 768 --width 768 --content-height 1024 --content-width 1024 --style-height 512 --style-width 512
 # Omit the new reference flags to keep the previous preprocessing behavior.
+# Single-block head/channel pruning, optionally with the token merging flags below:
+# bash train.sh --structured-prune-mask /path/to/mask.safetensors \
+#   --lora_checkpoint /path/to/style_lora.safetensors --output_path ./models/style_transfer/structured
 # Global content-guided DaTMe on both MLP grids, ToMeSD on text/style attention:
 # bash train.sh --kv-mode off --style-kv-mode isolated --lora_checkpoint /path/to/style_lora.safetensors \
 #   --token-merge-algorithm datme --token-merge-ratio-mlp 0.5 --token-merge-ratio-attn 0.5 \
@@ -39,9 +42,7 @@
 # TensorBoard: content_output/{keep_ratio,prune_ratio}, text_style/{keep_ratio,prune_ratio}.
 # tensorboard --logdir <output_path>/tensorboard_log
 
-# Keep the usual fixed-KV launch unless the caller selects a KV mode or
-# token merging. The Python entry point selects isolated text/style KV for
-# active merging and rejects an explicitly conflicting --kv-mode on.
+# Structured pruning and token merging select isolated text/style KV in Python.
 default_kv_args=(--kv-mode on)
 default_content_args=(--content-max-pixels 1048576)
 default_style_args=(--style-max-pixels 262144)
@@ -49,7 +50,7 @@ for arg in "$@"; do
   # Explicit reference dimensions and max-pixel limits are mutually exclusive.
   option="${arg%%=*}"
   case "${option//_/-}" in
-    --token-merge-*|--style-kv-mode|--kv-mode) default_kv_args=() ;;
+    --structured-prune-mask|--token-merge-*|--style-kv-mode|--kv-mode) default_kv_args=() ;;
     --content-height|--content-width|--content-max-pixels) default_content_args=() ;;
     --style-height|--style-width|--style-max-pixels) default_style_args=() ;;
   esac

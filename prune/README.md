@@ -1,5 +1,7 @@
 # 静态整层重要性评分
 
+单流块的 attention head 和 SwiGLU 通道剪枝请参见[结构化剪枝、LoRA 训练与推理](STRUCTURED.md)。
+
 两个入口都基于当前 **FLUX.2-klein-4B + 已有 LoRA + text_style_kvcache**，默认 **4 步、CFG 1**。不使用 HPS、FID 或人工图像评分；不修改 DiffSynth 源码，也不自动删除模型层。
 
 | 入口 | 输出分数 | 排序方向 |

@@ -352,6 +352,7 @@ def main(argv=None):
     opd_kwargs = {name.removeprefix("opd_"): value for name, value in vars(args).items() if name.startswith("opd_")}
     model = OPDTrainingModule(**opd_kwargs, **training_kwargs)
     if accelerator.is_main_process:
+        model.save_structured_prune_report(args.output_path)
         model.save_token_merge_report(args.output_path)
         model.save_opd_report(args.output_path)
     model_logger = TrainingModelLogger(

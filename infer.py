@@ -18,6 +18,7 @@ from eval.generate import make_pipeline
 from image_sizes import add_reference_size_arguments, prepare_reference_images, reference_size_settings
 from patch_mlp_compensation import METHODS as COMPENSATIONS, attach_mlp_compensation, compensation_spec
 from token_merge_options import (DATME_ALGORITHMS, MLP_DIAGNOSTICS, add_token_merge_arguments,
+                                 inference_merge_kwargs as _token_merge_kwargs,
                                  resolve_token_merge_layers, validate_schedule_lengths, validate_token_merge_options)
 
 PROMPT = ("Transfer the visual style of image 2 to image 1 while preserving the content, "
@@ -51,6 +52,8 @@ def parser():
                    help="Skip low-scored blocks using Amber/TinyFusion importance .safetensors; preserve layer IDs")
     p.add_argument("--target-params-b", type=float,
                    help="Active DiT base parameters in billions; all weights stay loaded. Requires --layer-prune-scores")
+    p.add_argument("--structured-prune-mask", "--structured_prune_mask", type=Path,
+                   help="Single-block head/channel mask from prune.structured_prune. Supports token merging.")
     p.add_argument("--token-prune", action="store_true",
                    help="Gather tokens using learned deterministic routers from the SAME --lora-path checkpoint")
     add_token_merge_arguments(p, inference=True)
@@ -77,13 +80,9 @@ def parser():
     return p
 
 
-def _token_merge_kwargs(args):
-    return dict(algorithm=args.token_merge_algorithm, ratio_mlp=args.token_merge_ratio_mlp,
-                ratio_attn=args.token_merge_ratio_attn, layers=args.token_merge_layers,
-                mlp_destination=args.token_merge_mlp_destination, seed=args.token_merge_seed,
-                mlp_diagnostic=args.token_merge_mlp_diagnostic, mlp_schedule=args.token_merge_mlp_schedule,
-                mlp_unmerge=args.token_merge_mlp_unmerge, attn_destination=args.token_merge_attn_destination,
-                attn_schedule=args.token_merge_attn_schedule, attn_seed=args.token_merge_attn_seed)
+def _style_kv_mode(args, merging):
+    accelerated = args.layer_prune_scores or args.token_prune or args.structured_prune_mask or merging
+    return args.style_kv_mode or ("cached" if accelerated else "off")
 
 
 def build_cases(args):
@@ -93,7 +92,7 @@ def build_cases(args):
                                    args.mlp_compensation_coefficient, args.mlp_compensation_rank)
     if correction is not None:
         merging["mlp_compensation"] = correction
-    style_kv_mode = args.style_kv_mode or ("cached" if args.layer_prune_scores or args.token_prune or merging else "off")
+    style_kv_mode = _style_kv_mode(args, merging)
     settings = {key: getattr(args, key) for key in ("alpha", "seed", "steps", "cfg", "height", "width", "dtype", "device")}
     settings.update(model_path=str(args.model_path), lora_path=str(args.lora_path) if args.lora_path else None,
                     alpha=args.alpha if args.lora_path else 0.0, output_format="raw_png",
@@ -108,6 +107,9 @@ def build_cases(args):
                                  "target_params_b": args.target_params_b} if args.layer_prune_scores else None,
                     edit_image_auto_resize=reference_sizes is None, reference_sizes=reference_sizes,
                     embedded_guidance=4.0, rand_device="cpu")
+    if args.structured_prune_mask:
+        settings["structured_prune"] = dict(mask_path=str(args.structured_prune_mask),
+                                            mask_sha256=sha256_file(args.structured_prune_mask))
     if args.visualize_datme:
         settings["visualize_datme"] = True
     cases = []
@@ -160,9 +162,16 @@ def main(argv=None):
     if (args.layer_prune_scores is None) != (args.target_params_b is None):
         raise ValueError("Use --layer-prune-scores and --target-params-b together")
     if args.kv_mode == "on" and (args.style_kv_mode not in (None, "off") or args.layer_prune_scores
-                                 or args.token_prune or merging is not None):
+                                 or args.token_prune or args.structured_prune_mask or merging is not None):
         raise ValueError("Run --kv-mode on separately from --style-kv-mode, pruning and token merging")
-    args.style_kv_mode = args.style_kv_mode or ("cached" if args.layer_prune_scores or args.token_prune or merging else "off")
+    args.style_kv_mode = _style_kv_mode(args, merging)
+    structured_mask = None
+    if args.structured_prune_mask is not None:
+        if args.style_kv_mode == "off" or args.token_prune or args.layer_prune_scores:
+            raise ValueError("Structured pruning requires text_style_kvcache without layer or token pruning")
+        from patch_structured_prune import attach_structured_prune, read_structured_mask
+        structured_mask = read_structured_mask(args.structured_prune_mask)
+        args.structured_prune_mask = structured_mask.path
     if merging is not None:
         if args.style_kv_mode == "off" or args.token_prune or args.layer_prune_scores is not None:
             raise ValueError("Token merging requires text_style_kvcache; run it separately from token/layer pruning")
@@ -217,6 +226,8 @@ def main(argv=None):
                          "infer.py", "eval/generate.py", "eval/common.py", "diffsynth/pipelines/flux2_image.py", "diffsynth/models/flux2_dit.py", "fixed_prompt.py", "image_sizes.py", "inference_profile.py", "patch_style_kv_cache.py", "patch_layer_prune.py", "patch_token_prune.py", "patch_token_merge.py", "token_merge_options.py")}}
     if args.kv_mode == "on":
         specification["implementation"]["patch_kvcache.py"] = sha256_file(root / "patch_kvcache.py")
+    if structured_mask is not None:
+        specification["implementation"]["patch_structured_prune.py"] = sha256_file(root / "patch_structured_prune.py")
     if args.visualize_datme:
         specification["implementation"]["datme_visualization.py"] = sha256_file(root / "datme_visualization.py")
     if args.mlp_compensation:
@@ -279,6 +290,11 @@ def main(argv=None):
     elif args.style_kv_mode != "off":
         from patch_style_kv_cache import attach_style_kv_cache
         kv_controller = attach_style_kv_cache(pipe, args.style_kv_mode)
+    structured = None
+    if structured_mask is not None:
+        structured = attach_structured_prune(pipe, structured_mask)
+        write_json(args.output_dir / "structured_prune.json", structured.stats())
+        print(structured.describe(), flush=True)
     token_controller = None
     if args.token_prune:
         token_controller = attach_token_prune(pipe, checkpoint=args.lora_path, trainable=False)
@@ -381,6 +397,7 @@ def main(argv=None):
         "median_pipeline_seconds": statistics.median(times) if times else None,
         "component_profile": component_report,
         "layer_prune": prune_report.stats() if prune_report is not None else None,
+        "structured_prune": structured.stats() if structured is not None else None,
         "token_merge": {"config": merge_controller.config() if merge_controller is not None else None,
                         "samples": [{"id": row["id"], **state[row["id"]]["token_merge"]}
                                     for row in pending if "token_merge" in state.get(row["id"], {})]},

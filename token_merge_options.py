@@ -54,6 +54,17 @@ def add_token_merge_arguments(parser, *, inference=False):
     return parser
 
 
+def inference_merge_kwargs(args):
+    """Shared by inference and calibration on the cached teacher trajectory."""
+    return dict(algorithm=args.token_merge_algorithm, ratio_mlp=args.token_merge_ratio_mlp,
+                ratio_attn=args.token_merge_ratio_attn, layers=args.token_merge_layers,
+                mlp_destination=args.token_merge_mlp_destination, seed=args.token_merge_seed,
+                mlp_diagnostic=getattr(args, "token_merge_mlp_diagnostic", None),
+                mlp_schedule=args.token_merge_mlp_schedule, mlp_unmerge=args.token_merge_mlp_unmerge,
+                attn_destination=args.token_merge_attn_destination,
+                attn_schedule=args.token_merge_attn_schedule, attn_seed=args.token_merge_attn_seed)
+
+
 def _layer_terms(layers):
     if not isinstance(layers, str) or not layers.strip():
         raise ValueError("--token-merge-layers must be all, double, single, or layer IDs/ranges")

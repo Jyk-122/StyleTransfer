@@ -1,1 +1,1 @@
-"""Whole-block importance scoring for the project's text/style KV pipeline."""
+"""Whole-block and single-block width scoring for the project's text/style KV pipeline."""

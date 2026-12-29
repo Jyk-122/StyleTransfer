@@ -1,4 +1,4 @@
-"""Shared inputs, teacher trajectories and score format for layer pruning."""
+"""Shared calibration inputs, teacher trajectories and pruning provenance."""
 from __future__ import annotations
 
 import argparse
@@ -187,17 +187,21 @@ def prepare_inputs(pipe, args, case):
     keys = ("latents", "embedded_guidance", "image_ids", "edit_latents", "edit_image_ids",
             "style_tokens", "condition_cache_key", "prompt_embeds", "text_ids")
     merged = {**shared, **positive}
+    if "token_merge_state" in merged:
+        keys += ("token_merge_state",)
     return {key: merged[key] for key in keys}
 
 
 @torch.no_grad()
-def teacher_trajectory(pipe, inputs):
+def teacher_trajectory(pipe, inputs, *, on_step_end=None):
     """All states follow the unchanged, LoRA-adapted, cached teacher's own rollout."""
     latent = inputs["latents"]
     trajectory = []
     for step, timestep in enumerate(pipe.scheduler.timesteps):
         t = timestep.reshape(1).to(device=pipe.device, dtype=pipe.torch_dtype)
         prediction = pipe.model_fn(dit=pipe.dit, **{**inputs, "latents": latent}, timestep=t)
+        if on_step_end is not None:
+            on_step_end(step)
         trajectory.append((latent.detach(), t, prediction.detach()))
         latent = pipe.step(pipe.scheduler, latents=latent, progress_id=step, noise_pred=prediction)
     return trajectory
@@ -211,12 +215,8 @@ def timestep_weights(args, timesteps):
     return values / values.sum()
 
 
-def run_metadata(args, cases, hashes, layers, shared_parameters, total_parameters, method):
-    return dict(format="styletransfer.layer_importance.v1", method=method,
-                score_direction="higher_is_more_important", prune_order="ascending",
-                layer_order=[row["name"] for row in layers], layers=layers,
-                shared_parameters=shared_parameters, total_dit_parameters=total_parameters,
-                attention="text_style_kvcache", teacher_mode="cached", cfg=1,
+def calibration_metadata(args, cases, hashes):
+    return dict(attention="text_style_kvcache", teacher_mode="cached", cfg=1,
                 arguments={k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()},
                 lora_sha256=sha256_file(args.lora_path),
                 metadata_sha256=sha256_file(args.metadata_path),
@@ -224,6 +224,14 @@ def run_metadata(args, cases, hashes, layers, shared_parameters, total_parameter
                 model_identity=local_model_identity(args.model_path), runtime=runtime_versions(),
                 cases=[{k: row[k] for k in ("id", "content", "style", "prompt", "seed")} for row in cases],
                 reference_sha256=hashes)
+
+
+def run_metadata(args, cases, hashes, layers, shared_parameters, total_parameters, method):
+    return dict(format="styletransfer.layer_importance.v1", method=method,
+                score_direction="higher_is_more_important", prune_order="ascending",
+                layer_order=[row["name"] for row in layers], layers=layers,
+                shared_parameters=shared_parameters, total_dit_parameters=total_parameters,
+                **calibration_metadata(args, cases, hashes))
 
 
 def save_scores(path, layers, scores, metadata):
